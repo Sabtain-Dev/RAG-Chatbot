@@ -15,3 +15,4 @@ __pycache__/
 *.log
 data/raw/*
 !data/raw/.gitkeep
+doc-agent/
