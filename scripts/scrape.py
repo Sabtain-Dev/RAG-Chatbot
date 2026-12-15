@@ -7,7 +7,7 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
 # 1. Configurable Target Domain (Works for any website)
-BASE_URL = "https://lumeluxe.pk"
+BASE_URL = "https://lumeluxe.vercel.app"
 
 # Global exclusion rules for non-knowledge paths
 EXCLUDE_PATTERNS = [
