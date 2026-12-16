@@ -1,7 +1,10 @@
 # RAG Chatbot: Architecture
 
 ## Overview
-Production-oriented RAG chatbot for Lumeluxe e-commerce customer support.
+Production-oriented RAG chatbot for LumeLuxe e-commerce customer support.
+It runs as a standalone static frontend plus a containerized FastAPI backend.
+Integration into the native React storefront and Stage 4/5 work are not part of
+this phase and require separate approval.
 
 ## Architecture
 
@@ -9,72 +12,111 @@ Production-oriented RAG chatbot for Lumeluxe e-commerce customer support.
 User
   |
   v
-Chat Widget (Vercel)
+Standalone Chat Frontend (Vercel, static HTML/CSS/JS)
   |
- HTTPS
+ HTTPS (exact CORS allowlist, no credentials)
   v
 FastAPI Backend (Docker / SnapDeploy)
   |
-  +------------------+
-  |                  |
-  v                  v
-ChromaDB           Groq API
-Vector Store         LLM
-  ^
-  |
-MongoDB Atlas
-Live Product Catalog
+  +------------------+------------------+
+  |                  |                  |
+  v                  v                  v
+ChromaDB          Groq API        MongoDB Atlas
+Vector Store       LLM            Live Product Catalog
 ```
 
 ## Components
-- Frontend: responsive HTML/CSS/JavaScript chat widget.
-- Backend: FastAPI with `/chat`, `/chat/reset`, and `/health`.
+- Frontend: accessible standalone chat widget in `frontend/` (streaming,
+  stop/retry, offline reset queue, dynamic viewport, scroll locking).
+- Backend endpoints: `POST /chat`, `POST /chat/stream` (SSE), `POST /chat/reset`,
+  `GET /health`, `GET /metrics`.
 - Retrieval: `BAAI/bge-small-en-v1.5` through FastEmbed/ONNX and ChromaDB.
+  Retrieval uses bounded context and one bounded broader retry when initial
+  retrieval is empty; empty or interrupted streams are handled explicitly.
 - LLM: Groq API using `openai/gpt-oss-20b`.
-- Product source: MongoDB Atlas live catalog.
-- Static source: processed About Us and Privacy Policy content.
-- Memory: session-based conversation context.
-- Protection: CORS, message limits, per-IP rate limiting, outbound LLM throttling.
+- Product authority: MongoDB Atlas `Lume_Luxe.sellerproducts` (active products)
+  is authoritative for current price, original price, discount, and stock.
+  The knowledge base is authoritative for descriptions, benefits, categories
+  and education. Stale KB price/stock signals are omitted from prompts and
+  ignored when they conflict with live MongoDB data. If live MongoDB cannot be
+  verified, the assistant says so instead of quoting stale values.
+- Knowledge base: cleaned text in `data/cleaned` indexed into `chroma_db`.
+- Memory: in-process, in-RAM only. Bounded to 6 messages per session, 500
+  sessions (LRU eviction) and 30 minutes idle expiry. `POST /chat/reset` clears
+  one session; a server restart clears everything. No conversation transcripts
+  are written to disk or logs.
+- Protection: exact CORS allowlist, strict request validation, per-IP rate
+  limiting (15/min chat and chat/stream, 10/min reset), outbound LLM throttle,
+  friendly non-leaking errors, and content-free operational metrics.
 
 ## RAG Flow
 
 ```text
-User Question
+User Question + bounded session history
      |
      v
-FastAPI /chat
+FastAPI /chat or /chat/stream
      |
      v
-Retrieve Relevant Documents
+Load live MongoDB catalogue + resolve product/context
+     |
+     +--> structured live facts (price, stock, comparison, fallback)
      |
      v
-Grounded Prompt
+Retrieve relevant KB documents (bounded context + one broader retry)
+     |
+     v
+Grounded prompt (live catalogue authoritative over stale KB values)
      |
      v
 Groq LLM
      |
      v
-Grounded Answer / Fallback
+Grounded / streamed answer, honest limitation or fallback
 ```
 
 ## Grounding Rule
-The chatbot must not fabricate unavailable information. If the knowledge base cannot support an answer, it should explicitly state that the information cannot be verified and provide the approved Lumeluxe contact route where appropriate.
+The chatbot must not fabricate unavailable information. Current price and stock
+come only from live MongoDB; descriptions and policy facts come from the KB.
+If the knowledge base or live catalogue cannot support an answer, the assistant
+states the limitation and offers rephrasing or the approved LumeLuxe contact
+route (WhatsApp/phone). `sources_found` is only true when the answer is
+genuinely supported; unavailable answers drop the sourced flag.
 
-## Security
-- Secrets supplied through environment variables.
-- No credentials committed to Git.
-- Only required MongoDB product data is ingested.
-- Customer PII is not ingested.
-- CORS is restricted to approved origins.
-- Chat endpoints are rate limited.
+## Knowledge Base Maintenance
+`scripts/kb_maintenance.py` provides a staged, approval-gated workflow:
+`stage` -> `validate` -> `index-staged` -> `verify-staged`, then human-approved
+`apply` / `rollback`. Staging and isolated indexing never modify live
+`data/cleaned` or `chroma_db`. Duplicate legacy product files and mojibake are
+handled at stage time; commercial price/stock lines are stripped so MongoDB
+remains the runtime authority. Backups stay outside the repository. Do not
+commit `chroma_db` runtime artifacts as part of a content update.
+
+## Security and Privacy
+- Secrets are supplied through environment variables; no credentials are
+  committed or exposed to the public frontend.
+- Only required MongoDB product data is ingested; customer PII is not ingested.
+- CORS allows only `https://lumeluxe.vercel.app` and `http://localhost:5173`
+  for development, with GET/POST methods, `Accept`/`Content-Type` headers and
+  `allow_credentials=False`. Preview/wildcard/`lumeluxe.pk` origins are rejected.
+- Chat inputs are length/character/session-ID validated; extra fields are
+  rejected; validation and server errors are friendly and contain no internals.
+- Request logging records only route/method/status/duration and exception type
+  where needed; it never logs message bodies, prompts, answers, session IDs, IPs
+  or query strings. `/metrics` exposes aggregate operational counters only
+  (requests, latency, 5xx, 429, LLM failures, empty/interrupted streams) and no
+  conversation content or per-user behaviour analytics.
+- Frontend browser storage holds only a random session ID and old session IDs
+  queued for reset while offline, never message text.
 
 ## Deployment
-Backend is containerized and deployed on SnapDeploy; the static frontend is deployed on Vercel.
+Backend is containerized (`Dockerfile`) and deployed on SnapDeploy; the static
+frontend is deployed on Vercel (`https://lumeluxe-chatbot.vercel.app`). The
+storefront is `https://lumeluxe.vercel.app`. Free-tier SnapDeploy may wake with
+HTTP 503 while starting.
 
-## Future Improvements
-- Query rewriting.
-- Automated knowledge-base refresh.
-- Persistent always-on hosting.
-- Improved retrieval evaluation.
-- Website widget integration.
-- Observability and analytics.
+## Not Yet Implemented (separate approval)
+- Native React storefront widget integration and retirement of the standalone
+  deployment (Stage 4/5).
+- Persistent always-on hosting / paid keep-warm.
+- New analytics or CRM integrations.

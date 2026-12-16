@@ -45,6 +45,17 @@
 *::after { box-sizing: border-box; }
 
 html { -webkit-text-size-adjust: 100%; }
+html.ll-scroll-locked,
+body.ll-scroll-locked {
+  overflow: hidden !important;
+  overscroll-behavior: none;
+}
+body.ll-scroll-locked {
+  position: fixed;
+  left: 0;
+  right: 0;
+  width: 100%;
+}
 body {
   margin: 0;
   min-height: 100vh;
@@ -144,7 +155,9 @@ a { color: inherit; }
 .ll-chat-input:focus-visible,
 .ll-chat-whatsapp:focus-visible,
 .ll-chat-confirm__btn:focus-visible,
-.ll-chat-product-card:focus-visible {
+.ll-chat-privacy__link:focus-visible,
+.ll-notice__btn:focus-visible,
+.ll-new-messages:focus-visible {
   outline: 2px solid var(--color-gold);
   outline-offset: 2px;
 }
@@ -246,6 +259,7 @@ a { color: inherit; }
 
 .ll-chat-header__actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 .ll-chat-icon-btn {
+  position: relative;
   width: 36px; height: 36px;
   min-width: 36px; min-height: 36px;
   border-radius: 999px;
@@ -257,6 +271,13 @@ a { color: inherit; }
 }
 .ll-chat-icon-btn:hover { background: rgba(250,250,249,0.1); color: var(--color-cream); }
 .ll-chat-icon-btn--close { width: 40px; height: 40px; }
+.ll-chat-icon-btn::after {
+  content: "";
+  position: absolute;
+  left: 50%; top: 50%;
+  width: 44px; height: 44px;
+  transform: translate(-50%, -50%);
+}
 
 /* Status strip */
 .ll-chat-status-strip {
@@ -304,10 +325,12 @@ a { color: inherit; }
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 16px 16px 12px;
+  padding: 12px 16px 8px;
   background: var(--color-cream);
-  scroll-behavior: smooth;
   overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  scroll-padding-block: 12px 16px;
 }
 .ll-chat-messages::-webkit-scrollbar { width: 6px; }
 .ll-chat-messages::-webkit-scrollbar-track { background: transparent; }
@@ -330,7 +353,7 @@ a { color: inherit; }
   display: flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   flex-shrink: 0;
 }
 .ll-chat-welcome__title {
@@ -339,21 +362,21 @@ a { color: inherit; }
   line-height: 25px;
   font-weight: 500;
   color: var(--color-ink);
-  margin-bottom: 2px;
+  margin-bottom: 1px;
   letter-spacing: -0.01em;
 }
 .ll-chat-welcome__body {
   font-size: 13px;
   line-height: 20px;
   color: var(--color-muted-foreground);
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   max-width: 300px;
 }
-.ll-chat-prompts { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.ll-chat-prompts { display: flex; flex-direction: column; gap: 5px; width: 100%; }
 .ll-chat-prompt {
   width: 100%;
   min-height: 44px;
-  padding: 10px 14px;
+  padding: 10px 12px;
   border: 1px solid var(--color-line);
   border-radius: 999px;
   background: var(--color-surface);
@@ -364,7 +387,7 @@ a { color: inherit; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   text-align: left;
   transition: border-color var(--ll-duration-fast) var(--ll-ease-standard),
               color var(--ll-duration-fast) var(--ll-ease-standard),
@@ -492,73 +515,11 @@ a { color: inherit; }
   margin-left: 6px;
 }
 
-/* Product card (Stage 2 UI fixture / compatible with future metadata) */
-.ll-product-card {
-  display: flex;
-  gap: 12px;
-  margin-top: 10px;
-  padding: 10px;
-  background: #fcfcfb;
-  border: 1px solid var(--color-line);
-  border-radius: 10px;
-  text-decoration: none;
-  color: inherit;
-  transition: border-color var(--ll-duration-fast) var(--ll-ease-standard), box-shadow var(--ll-duration-fast) var(--ll-ease-standard);
-}
-.ll-product-card:hover { border-color: #c9bda8; box-shadow: 0 4px 12px rgba(28,25,23,0.05); }
-.ll-product-card__media {
-  width: 72px;
-  min-width: 72px;
-  height: 72px;
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--color-muted);
-  border: 1px solid #eceae7;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #a8a29e;
-}
-.ll-product-card__media img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.ll-product-card__body { min-width: 0; flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 2px; }
-.ll-product-card__name {
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--color-ink);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.ll-product-card__meta {
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--color-muted-foreground);
-}
-.ll-product-card__row { display: flex; align-items: center; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
-.ll-product-card__price { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--color-ink); }
-.ll-product-card__price-old { font-size: 11px; color: #78716c; text-decoration: line-through; }
-.ll-product-card__stock { font-size: 10px; line-height: 14px; font-weight: 600; letter-spacing: 0.02em; }
-.ll-product-card__stock.is-in { color: var(--color-success); }
-.ll-product-card__stock.is-low { color: #b45309; }
-.ll-product-card__stock.is-out { color: var(--color-error); }
-.ll-product-card__cta {
-  margin-top: 6px;
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 600;
-  color: var(--color-ink);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.ll-product-card__cta svg { color: var(--color-gold); }
 /* Composer */
 .ll-chat-composer-wrap {
   border-top: 1px solid var(--color-line);
   background: var(--color-surface);
-  padding: 10px 12px;
+  padding: 8px 12px;
   flex-shrink: 0;
 }
 .ll-chat-confirm {
@@ -613,7 +574,7 @@ a { color: inherit; }
   outline: none;
   transition: border-color var(--ll-duration-fast) var(--ll-ease-standard), box-shadow var(--ll-duration-fast) var(--ll-ease-standard);
 }
-.ll-chat-input::placeholder { color: #8a8580; }
+.ll-chat-input::placeholder { color: #6f6a64; }
 .ll-chat-input:hover { border-color: #b8b4af; }
 .ll-chat-input:focus {
   border-color: var(--color-gold);
@@ -629,9 +590,9 @@ a { color: inherit; }
   right: 12px;
   top: 50%;
   transform: translateY(-50%);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 14px;
-  color: #7b756f;
+  color: var(--color-muted-foreground);
   pointer-events: none;
   display: none;
 }
@@ -662,11 +623,11 @@ a { color: inherit; }
 .ll-chat-send[data-mode="stop"] { background: #44403c; }
 
 .ll-chat-footer {
-  margin-top: 10px;
+  margin-top: 6px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
 }
 .ll-chat-whatsapp {
   display: inline-flex;
@@ -683,11 +644,30 @@ a { color: inherit; }
 .ll-chat-whatsapp svg { color: #1f8f4c; flex-shrink: 0; }
 .ll-chat-whatsapp:hover { color: var(--color-ink); text-decoration: underline; text-underline-offset: 2px; }
 .ll-chat-disclaimer {
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 15px;
-  color: #6d6863;
+  color: var(--color-muted-foreground);
   text-align: center;
-  max-width: 300px;
+  max-width: 330px;
+}
+.ll-chat-privacy__link {
+  color: var(--color-gold);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.ll-chat-privacy__link:hover { color: var(--color-ink); }
+.ll-chat-privacy {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-muted-foreground);
+  text-align: center;
+  max-width: 358px;
+}
+.ll-msg__source {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-muted-foreground);
 }
 
 /* Motion */
@@ -704,20 +684,20 @@ a { color: inherit; }
   50% { opacity: 1; transform: scale(1); }
 }
 
-/* Responsive: mobile sheet */
+/* Responsive: mobile sheet (dynamic viewport + keyboard aware) */
 @media (max-width: 639px) {
   .ll-chat-root {
-    right: 16px;
-    bottom: 16px;
+    right: calc(16px + env(safe-area-inset-right, 0px));
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   }
   .ll-chat-panel {
     left: 0;
     right: 0;
-    bottom: 0;
-    top: 0;
+    top: var(--ll-vv-top, 0px);
+    bottom: auto;
     width: 100%;
-    height: 100dvh;
-    max-height: 100dvh;
+    height: var(--ll-vv-height, 100dvh);
+    max-height: var(--ll-vv-height, 100dvh);
     border: 0;
     border-radius: 0;
     transform-origin: bottom center;
@@ -726,13 +706,23 @@ a { color: inherit; }
   .ll-chat-panel.is-open { transform: translateY(0); }
   .ll-chat-header {
     padding-top: calc(12px + env(safe-area-inset-top, 0px));
+    padding-left: calc(16px + env(safe-area-inset-left, 0px));
+    padding-right: calc(12px + env(safe-area-inset-right, 0px));
     min-height: calc(60px + env(safe-area-inset-top, 0px));
   }
+  .ll-chat-status-strip {
+    padding-left: calc(16px + env(safe-area-inset-left, 0px));
+    padding-right: calc(16px + env(safe-area-inset-right, 0px));
+  }
   .ll-chat-composer-wrap {
-    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    padding-left: calc(12px + env(safe-area-inset-left, 0px));
+    padding-right: calc(12px + env(safe-area-inset-right, 0px));
   }
   .ll-chat-input { font-size: 16px; } /* prevent iOS zoom */
-  .ll-chat-messages { padding: 16px 16px 12px; }
+  .ll-chat-messages {
+    padding: 14px calc(16px + env(safe-area-inset-right, 0px)) 10px calc(16px + env(safe-area-inset-left, 0px));
+  }
   .demo-page { padding: 40px 20px 100px; }
 }
 
@@ -743,6 +733,14 @@ a { color: inherit; }
     bottom: 16px;
   }
   .ll-chat-root { bottom: 16px; }
+}
+
+/* Short desktop viewports: keep the full welcome and footer visible */
+@media (max-height: 720px) and (min-width: 640px) {
+  .ll-chat-header { padding-top: 9px; padding-bottom: 9px; }
+  .ll-chat-messages { padding-top: 8px; padding-bottom: 6px; }
+  .ll-chat-composer-wrap { padding-top: 6px; padding-bottom: 6px; }
+  .ll-chat-prompts { gap: 4px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -819,10 +817,3 @@ a { color: inherit; }
   border-radius: 4px;
 }
 .ll-msg--user .ll-msg__content code { background: rgba(255,255,255,0.12); }
-
-/* Product image fallback (used only when the response has no image) */
-.ll-product-card__placeholder {
-  width: 100%; height: 100%;
-  display: flex; align-items: center; justify-content: center;
-  color: #a8a29e;
-}

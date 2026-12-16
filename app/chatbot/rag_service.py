@@ -1,9 +1,23 @@
 import re
+import unicodedata
 import uuid
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import List, Optional, Tuple
+
 from app.chatbot.generator import generate, generate_stream
-from app.chatbot.retriever import retrieve
 from app.chatbot.memory import memory
+from app.chatbot.product_catalog import (
+    CatalogSnapshot,
+    LiveProduct,
+    ProductMatcher,
+    build_matcher,
+    format_money,
+    get_live_catalog,
+)
+from app.chatbot.retriever import BROADER_DISTANCE_THRESHOLD, retrieve
 from app.core.config import CONTACT_INFO
+from app.core.metrics import metrics
 from app.models.chat import ChatRequest, ChatResponse
 
 GREETINGS = {
@@ -22,57 +36,167 @@ PREAMBLE_REGEX = re.compile(
     r"^(hi|hello|hey|good morning|good afternoon|good evening|please|could you|can you|tell me|i want to know|i was wondering|do you know)\b[!\.,\s]*",
     re.IGNORECASE,
 )
-REFERENCE_REGEX = re.compile(r"\b(it|its|that product|the product|this product)\b", re.IGNORECASE)
-PRODUCT_REFERENCE_REGEX = re.compile(
-    r"(lume luxe herbal hair oil\s*(?:&|and)\s*shampoo|"
-    r"(?:vitamin c|goat milk|coffee|multani mitte|menthol|neem|charcoal|"
-    r"aloe vera|acne|whitening) herbal soap)",
+
+PRONOUN_REFERENCE_RE = re.compile(
+    r"\b(?:it|its|it's|they|them|their|theirs|those|these)\b", re.IGNORECASE
+)
+STRONG_DEMONSTRATIVE_RE = re.compile(
+    r"\b(?:that product|this product|the product|that item|this item|the item|"
+    r"that one|this one|the same one|that|this)\b",
     re.IGNORECASE,
 )
-PRODUCT_NAMES = (
-    "Vitamin C Herbal Soap", "Goat Milk Herbal Soap", "Coffee Herbal Soap",
-    "Multani Mitte Herbal Soap", "Menthol Herbal Soap", "Neem Herbal Soap",
-    "Charcoal Herbal Soap", "Aloe Vera Herbal Soap", "Acne Herbal Soap",
-    "Whitening Herbal Soap", "Lume Luxe Herbal Hair Oil & Shampoo",
+DEMONSTRATIVE_RE = re.compile(
+    r"\b(?:that|this|those|these|that product|this product|the product|"
+    r"that one|this one|the same one)\b",
+    re.IGNORECASE,
 )
-PRODUCT_FACTS = {
-    "vitamin c herbal soap": {"name": "Vitamin C Herbal Soap", "price": "Rs.600", "original": ""},
-    "goat milk herbal soap": {"name": "Goat Milk Herbal Soap", "price": "Rs.600", "original": ""},
-    "coffee herbal soap": {"name": "Coffee Herbal Soap", "price": "Rs.600", "original": ""},
-    "multani mitte herbal soap": {"name": "Multani Mitte Herbal Soap", "price": "Rs.600", "original": ""},
-    "menthol herbal soap": {"name": "Menthol Herbal Soap", "price": "Rs.600", "original": ""},
-    "neem herbal soap": {"name": "Neem Herbal Soap", "price": "Rs.600", "original": ""},
-    "charcoal herbal soap": {"name": "Charcoal Herbal Soap", "price": "Rs.600", "original": ""},
-    "aloe vera herbal soap": {"name": "Aloe Vera Herbal Soap", "price": "Rs.600", "original": ""},
-    "acne herbal soap": {"name": "Acne Herbal Soap", "price": "Rs.600", "original": ""},
-    "whitening herbal soap": {"name": "Whitening Herbal Soap", "price": "Rs.600", "original": ""},
-    "lume luxe herbal hair oil & shampoo": {
-        "name": "Lume Luxe Herbal Hair Oil & Shampoo", "price": "Rs.2700", "original": "Rs.3000"
-    },
-}
+ORDINAL_RE = re.compile(
+    r"\b(?:the\s+)?(first|second|third|last|former|latter)(?:\s+(?:one|product|item))?\b",
+    re.IGNORECASE,
+)
+OTHER_RE = re.compile(
+    r"\b(?:(?:the\s+)?other(?:\s+(?:one|product|item))?|another(?:\s+(?:one|product|item))?)\b",
+    re.IGNORECASE,
+)
+QUERY_INTENT_RE = re.compile(
+    r"\b(price|prices|cost|costs|how much|stock|in stock|out of stock|availability|"
+    r"available|original price|discount|discounts|save|saving|savings|cheap|cheaper|"
+    r"expensive|compare|comparison|ingredients?|benefits?|details?|description)\b",
+    re.IGNORECASE,
+)
+PRICE_INTENT_RE = re.compile(
+    r"\b(price|prices|cost|costs|how much|discount|discounts|original price|"
+    r"save|saving|savings|cheap|cheaper|cheapest|expensive|more expensive|"
+    r"most expensive|costs? more|costs? less|compare|comparison|vs|versus)\b",
+    re.IGNORECASE,
+)
+STOCK_INTENT_RE = re.compile(
+    r"\b(stock|in stock|out of stock|availability|available|inventory)\b", re.IGNORECASE
+)
+ORIGINAL_PRICE_RE = re.compile(r"\boriginal price\b|\bbefore discount\b", re.IGNORECASE)
+DISCOUNT_INTENT_RE = re.compile(
+    r"\b(discount|discounts|save|saving|savings|how much do i save|how much can i save)\b",
+    re.IGNORECASE,
+)
+COMPARISON_INTENT_RE = re.compile(
+    r"\b(compare|comparison|vs|versus|cheaper|cheapest|more expensive|most expensive|"
+    r"costs? more|costs? less|difference between|difference in price|which costs?|"
+    r"which (?:one )?is (?:more|less|cheaper|expensive))\b",
+    re.IGNORECASE,
+)
+DESCRIPTIVE_INTENT_RE = re.compile(
+    r"\b(tell me about|describe|description|benefits?|ingredients?|good for|"
+    r"used for|what does .* do|how does .* work)\b",
+    re.IGNORECASE,
+)
+CATALOGUE_LIST_RE = re.compile(
+    r"\b(products?|items?|catalogue|catalog|range|everything|all)\b", re.IGNORECASE
+)
+LIST_QUERY_RE = re.compile(
+    r"\b(what|which|list|show|give|tell|price|prices|cost|stock|available|availability)\b",
+    re.IGNORECASE,
+)
+
+PRICE_LINE_RE = re.compile(r"^\s*(?:Price|Original Price|Availability)\s*:.*$", re.IGNORECASE | re.MULTILINE)
+PRICE_TOKEN_RE = re.compile(r"(?:Rs\.?|PKR|\$)\s*[\d,]+(?:\.\d+)?", re.IGNORECASE)
+STOCK_TOKEN_RE = re.compile(r"\b(?:In Stock|Out of Stock)\b", re.IGNORECASE)
+OFFER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?%\s*OFF\b", re.IGNORECASE)
+
+MAX_CONTEXT_CHARS = 6000
+MAX_DOC_CHARS = 1200
+MAX_LIVE_BLOCK_PRODUCTS = 8
+
+FALLBACK_PREFIX = "I couldn't find this information in the LumeLuxe store information."
 
 
-def _build_context(documents: list[dict]) -> str:
-    """Labels each chunk with what it actually is — a specific product or a
-    general page — so the LLM can ground answers precisely (Day 8 Part 4)."""
-    blocks = []
+def _join_names(names: List[str]) -> str:
+    names = [n for n in names if n]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
+def _sanitize_kb_document(text: str) -> str:
+    """
+    Remove stale price/stock signals from KB excerpts. Live MongoDB facts are
+    injected separately and are authoritative (B4/B5).
+    """
+    cleaned = PRICE_LINE_RE.sub("", str(text or ""))
+    cleaned = PRICE_TOKEN_RE.sub("[price omitted]", cleaned)
+    cleaned = STOCK_TOKEN_RE.sub("[availability omitted]", cleaned)
+    cleaned = OFFER_TOKEN_RE.sub("[offer omitted]", cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _format_percent(value: Optional[Decimal]) -> str:
+    if value is None:
+        return ""
+    value = Decimal(value)
+    if value == value.to_integral_value():
+        return str(int(value))
+    return f"{value.normalize():f}"
+
+
+def _build_context(documents: list[dict], live_block: str = "") -> str:
+    """Bounded, labelled context with live facts first and stale prices removed."""
+    parts: List[str] = []
+    used = 0
+    if live_block:
+        parts.append(live_block)
+        used += len(live_block)
+
     for i, item in enumerate(documents):
         meta = item.get("metadata") or {}
-        doc = item["document"]
+        text = _sanitize_kb_document(item.get("document", ""))
+        if not text:
+            continue
+        if len(text) > MAX_DOC_CHARS:
+            text = text[: MAX_DOC_CHARS - 1].rstrip() + "…"
         if meta.get("source") == "product":
-            header = f"[Chunk {i+1} | Product: {meta.get('product_name', 'Unknown')} | Category: {meta.get('category', 'General')}]"
+            header = (
+                f"[Chunk {i+1} | Product: {meta.get('product_name', 'Unknown')} | "
+                f"Category: {meta.get('category', 'General')}]"
+            )
         else:
             header = f"[Chunk {i+1} | Page: {meta.get('page', 'Website')}]"
-        blocks.append(f"{header}\n{doc}")
-    return "\n\n".join(blocks)
+        block = f"{header}\n{text}"
+        if used + len(block) + 2 > MAX_CONTEXT_CHARS:
+            break
+        parts.append(block)
+        used += len(block) + 2
+    return "\n\n".join(parts)
 
+@dataclass
+class Resolution:
+    query: str
+    products: List[str] = field(default_factory=list)
+    clarify: Optional[str] = None
+    used_history: bool = False
+    intent_text: str = ""
+
+@dataclass
+class Prepared:
+    session_id: str
+    kind: str  # "answer" | "generate"
+    answer: str = ""
+    sources_found: bool = False
+    question: str = ""
+    context: str = ""
+    history: Optional[List[dict]] = None
 
 class RAGService:
 
     def __init__(self, top_k: int = 5):
         self.top_k = top_k
 
-    def _check_conversational_intent(self, message: str) -> str | None:
+    # ---------- Intent / resolution ----------
+    def _check_conversational_intent(self, message: str) -> Optional[str]:
         cleaned = message.strip().lower().rstrip("!.,?")
         if cleaned in GREETINGS:
             return "Hello! Welcome to Lumeluxe. How can I assist you with our skincare and beauty products today?"
@@ -91,189 +215,671 @@ class RAGService:
             cleaned = new_cleaned
         return cleaned if len(cleaned) > 2 else message
 
-    def _resolve_search_query(self, message: str, history: list[dict]) -> str | None:
-        """Attach the last mentioned product to a reference-based follow-up."""
-        if not REFERENCE_REGEX.search(message):
-            return self._clean_search_query(message)
-
-        for turn in reversed(history):
-            match = PRODUCT_REFERENCE_REGEX.search(turn.get("content", ""))
-            if match:
-                subject = match.group(1).replace("&", "and")
-                return f"{self._clean_search_query(message)} about {subject}"
-
-        return None
-
     @staticmethod
     def _history_question(message: str) -> bool:
         cleaned = message.lower()
-        return "what product were we discussing" in cleaned or "what were we discussing" in cleaned
+        return (
+            "what product were we discussing" in cleaned
+            or "what were we discussing" in cleaned
+            or "which product were we discussing" in cleaned
+            or "which product were we talking about" in cleaned
+        )
+
+    def _answer_history_question(self, history: List[dict], matcher: ProductMatcher) -> str:
+        if not history:
+            return (
+                "We haven't discussed a specific product yet. Ask me about any "
+                "LumeLuxe product and I'll help."
+            )
+        for turn in reversed(history):
+            keys = matcher.match_keys(turn.get("content", ""))
+            if keys:
+                names = [matcher.display_name(k) for k in keys]
+                return f"We were discussing {_join_names(names)}."
+        return (
+            "I couldn't find a specific product in our recent conversation. "
+            "Please tell me which product you mean and I'll help."
+        )
 
     @staticmethod
-    def _product_facts(documents: list[dict]) -> dict[str, dict[str, str]]:
-        facts = {key: value.copy() for key, value in PRODUCT_FACTS.items()}
-        for item in documents:
-            text = item.get("document", "")
-            metadata = item.get("metadata") or {}
-            name = metadata.get("product_name")
-            if not name:
-                match = re.search(r"PRODUCT:\s*(.+)", text, re.IGNORECASE)
-                name = match.group(1).strip() if match else None
-            if not name:
+    def _ordinal_index(message: str) -> Optional[Tuple[str, Optional[int]]]:
+        if OTHER_RE.search(message):
+            return ("other", None)
+        match = ORDINAL_RE.search(message)
+        if not match:
+            return None
+        word = match.group(1).lower()
+        mapping = {"first": 0, "former": 0, "second": 1, "latter": 1, "third": 2, "last": -1}
+        return ("ordinal", mapping[word])
+
+    @staticmethod
+    def _inherited_intent(message: str, history: List[dict]) -> str:
+        """Carry the previous user intent across short switching follow-ups."""
+        if QUERY_INTENT_RE.search(message) or not history:
+            return ""
+        if len(message.strip().split()) > 7:
+            return ""
+        for turn in reversed(history):
+            if turn.get("role") != "user":
                 continue
-            current = re.search(r"(?:^|\n)Price:\s*(Rs\.[\d,.]+)", text, re.IGNORECASE)
-            original = re.search(r"(?:^|\n)Original Price:\s*(Rs\.[\d,.]+)", text, re.IGNORECASE)
-            parsed = facts.get(name.lower(), {}).copy()
-            if current:
-                parsed["price"] = current.group(1)
-            if original:
-                parsed["original"] = original.group(1)
-            parsed["name"] = name
-            facts[name.lower()] = parsed
-        return facts
+            content = str(turn.get("content", ""))
+            if QUERY_INTENT_RE.search(content):
+                return content
+        return ""
 
-    def _structured_answer(self, message: str, documents: list[dict], search_query: str = "") -> str | None:
-        lowered = message.lower()
-        if "cookie" in lowered:
-            return (
-                "Yes. Cookies are used to enhance user experience and site navigation. "
-                "Disabling cookies may affect some website functionality."
+    def _resolve_request(self, message: str, history: List[dict], matcher: ProductMatcher) -> Resolution:
+        compare_intent = bool(COMPARISON_INTENT_RE.search(message))
+        inherited_intent = self._inherited_intent(message, history)
+
+        # 1) Direct product mention(s) — handles switching and multiple products.
+        direct_matches = matcher.find_matches(message)
+        if direct_matches:
+            keys: List[str] = []
+            for match in direct_matches:
+                for key in match.keys:
+                    if key not in keys:
+                        keys.append(key)
+            ambiguous_alias = any(len(match.keys) > 1 for match in direct_matches)
+            if ambiguous_alias and len(keys) > 1 and not compare_intent:
+                names = [matcher.display_name(k) for k in keys]
+                return Resolution(
+                    query="",
+                    clarify=f"Which product do you mean: {_join_names(names)}?",
+                )
+            canonical = [matcher.display_name(k) for k in keys]
+            query = f"{self._clean_search_query(message)} {' '.join(canonical)}".strip()
+            return Resolution(
+                query=query,
+                products=keys,
+                intent_text=inherited_intent,
             )
 
-        facts = self._product_facts(documents)
-        lookup_text = f"{lowered} {search_query.lower()}"
-        matched = [facts[name.lower()] for name in PRODUCT_NAMES if name.lower() in lookup_text and name.lower() in facts]
-        if "hair oil" in lowered and "shampoo" in lowered:
-            matched.extend(item for item in facts.values() if "hair oil" in item["name"].lower() and item not in matched)
-        if matched and "hair oil" in matched[0]["name"].lower() and any(
-            phrase in lowered for phrase in ("tell me about", "what is", "details")
-        ) and not any(term in lowered for term in ("price", "discount", "save", "stock")):
+        # 2) Gather product mentions from recent conversation turns (newest first).
+        groups: List[Tuple[str, List[str]]] = []
+        for turn in reversed(history or []):
+            turn_keys = matcher.match_keys(turn.get("content", ""))
+            if turn_keys:
+                groups.append((turn.get("role", ""), turn_keys))
+        latest_group = groups[0][1] if groups else []
+        assistant_group = next((keys for role, keys in groups if role == "assistant"), [])
+
+        ordinal = self._ordinal_index(message)
+        has_pronoun = bool(PRONOUN_REFERENCE_RE.search(message))
+        has_demonstrative = bool(DEMONSTRATIVE_RE.search(message))
+        has_strong_demonstrative = bool(STRONG_DEMONSTRATIVE_RE.search(message))
+        has_ref = bool(ordinal) or has_pronoun or has_demonstrative
+        has_intent = bool(QUERY_INTENT_RE.search(message))
+        short_followup = (
+            not has_ref
+            and len(message.strip().split()) <= 4
+            and has_intent
+            and bool(latest_group)
+        )
+
+        if not (has_ref or short_followup):
+            return Resolution(query=self._clean_search_query(message), products=[])
+
+        if ordinal:
+            kind, index = ordinal
+            if not latest_group:
+                return Resolution(
+                    query="",
+                    clarify="Which product are you asking about? Please include the product name.",
+                )
+            if kind == "other":
+                if len(latest_group) >= 2:
+                    if len(assistant_group) == 1 and assistant_group[0] in latest_group:
+                        target = next(k for k in latest_group if k != assistant_group[0])
+                        resolved = [target]
+                    else:
+                        names = [matcher.display_name(k) for k in latest_group]
+                        return Resolution(
+                            query="",
+                            clarify=f"Which product do you mean: {_join_names(names)}?",
+                        )
+                else:
+                    prior = [k for _, keys in groups[1:] for k in keys if k not in latest_group]
+                    if prior:
+                        resolved = [prior[0]]
+                    else:
+                        name = matcher.display_name(latest_group[0])
+                        return Resolution(
+                            query="",
+                            clarify=f"Only {name} was recently discussed. Which other product do you mean?",
+                        )
+            else:
+                assert index is not None
+                try:
+                    resolved = [latest_group[index]]
+                except IndexError:
+                    names = [matcher.display_name(k) for k in latest_group]
+                    return Resolution(
+                        query="",
+                        clarify=f"Which product do you mean: {_join_names(names)}?",
+                    )
+        elif has_ref or short_followup:
+            if not latest_group:
+                if has_pronoun or has_strong_demonstrative:
+                    return Resolution(
+                        query="",
+                        clarify="Which product are you asking about? Please include the product name.",
+                    )
+                # Weak demonstrative with no product context: treat as a normal query.
+                return Resolution(query=self._clean_search_query(message), products=[])
+            if len(latest_group) == 1:
+                resolved = [latest_group[0]]
+            elif compare_intent:
+                resolved = list(latest_group)
+            else:
+                names = [matcher.display_name(k) for k in latest_group]
+                return Resolution(
+                    query="",
+                    clarify=f"Which product do you mean: {_join_names(names)}?",
+                )
+        else:
+            return Resolution(query=self._clean_search_query(message), products=[])
+
+        canonical = [matcher.display_name(k) for k in resolved]
+        query = f"{self._clean_search_query(message)} {' '.join(canonical)}".strip()
+        return Resolution(
+            query=query,
+            products=resolved,
+            used_history=True,
+            intent_text=inherited_intent,
+        )
+
+    # ---------- Live facts / structured answers ----------
+    @staticmethod
+    def _live_unavailable_answer(subject: str = "") -> str:
+        if subject:
             return (
-                "Lume Luxe Herbal Hair Oil & Shampoo is a haircare product for hair fall, dandruff, "
-                "weakness, and lack of shine. The hair oil strengthens roots, helps eliminate dandruff, "
-                "and promotes hair growth. The shampoo cleanses hair, helps eliminate dandruff, and gives "
-                "natural shine and softness. It is in stock. Current price: Rs.2700; original price: Rs.3000; "
-                "discount: 10% (save Rs.300)."
+                f"I can't verify the current price or availability of {subject} because the live "
+                "product catalogue is temporarily unavailable. Please try again shortly, or "
+                f"contact the LumeLuxe team:\n{CONTACT_INFO}"
             )
-        if any(term in lowered for term in ("which costs more", "which is more expensive", "compare")) and len(matched) >= 2:
-            first, second = matched[:2]
-            first_price = first["price"]
-            second_price = second["price"]
-            first_value = float(first_price.replace("Rs.", "").replace(",", ""))
-            second_value = float(second_price.replace("Rs.", "").replace(",", ""))
-            winner = first["name"] if first_value > second_value else second["name"]
-            return f"{first['name']} costs {first_price}. {second['name']} costs {second_price}. {winner} costs more."
-
-        if matched and any(term in lowered for term in ("original price", "current price", "price", "how much can i save", "how much do i save", "discount")):
-            product = matched[0]
-            if "original price" in lowered:
-                return f"The original price of {product['name']} is {product['original'] or product['price']}."
-            if "save" in lowered and product["original"] and product["price"]:
-                saved = float(product["original"].replace("Rs.", "").replace(",", "")) - float(product["price"].replace("Rs.", "").replace(",", ""))
-                return f"You can save Rs.{saved:,.2f} on {product['name']}."
-            if "current price" in lowered or "price" in lowered or "discount" in lowered:
-                return f"The current price of {product['name']} is {product['price']}."
-
-        return None
+        return (
+            "I can't verify current prices or availability because the live product catalogue is "
+            "temporarily unavailable. Please try again shortly, or contact the LumeLuxe team:\n"
+            f"{CONTACT_INFO}"
+        )
 
     @staticmethod
     def _fallback_answer() -> str:
         return (
-            "I couldn't find this information on the Lumeluxe website.\n\n"
-            f"Please contact the Lumeluxe team:\n{CONTACT_INFO}"
+            f"{FALLBACK_PREFIX}\n\n"
+            "Please try rephrasing your question, or contact the LumeLuxe team for help:\n"
+            f"{CONTACT_INFO}"
         )
 
-    def ask(self, request: ChatRequest) -> ChatResponse:
+    @staticmethod
+    def _friendly_error_answer() -> str:
+        return (
+            "The assistant is temporarily unavailable. Please try again in a moment, or "
+            f"contact the LumeLuxe team for help:\n{CONTACT_INFO}"
+        )
+
+    @staticmethod
+    def _answer_is_unavailable(answer: str) -> bool:
+        lowered = re.sub(r"\s+", " ", str(answer or "").lower())
+        return any(
+            phrase in lowered
+            for phrase in (
+                "couldn't find",
+                "could not find",
+                "can't find",
+                "cannot find",
+                "didn't find",
+                "did not find",
+                "no information",
+                "not listed in",
+                "don't have any information",
+                "don't have that information",
+                "do not have any information",
+                "do not have that information",
+                "no relevant information",
+                "not present in the provided",
+                "not in the provided context",
+            )
+        )
+
+    def _build_live_block(
+        self,
+        snapshot: CatalogSnapshot,
+        matcher: ProductMatcher,
+        matched_keys: List[str],
+        documents: list[dict],
+    ) -> str:
+        if not snapshot.available:
+            return (
+                "LIVE CATALOGUE: unavailable. Do not state current prices or availability; "
+                "clearly say live price/availability cannot be verified."
+            )
+        by_key = snapshot.by_key()
+        selected: List[LiveProduct] = []
+        for key in matched_keys:
+            if key in by_key and by_key[key] not in selected:
+                selected.append(by_key[key])
+        if not selected:
+            if len(snapshot.products) <= MAX_LIVE_BLOCK_PRODUCTS:
+                selected = list(snapshot.products)
+            else:
+                seen = set()
+                for doc in documents:
+                    meta = doc.get("metadata") or {}
+                    doc_name = meta.get("product_name") or ""
+                    keys = matcher.match_keys(doc_name) or matcher.match_keys(str(doc.get("document", ""))[:400])
+                    for key in keys:
+                        if key in by_key and key not in seen:
+                            seen.add(key)
+                            selected.append(by_key[key])
+                        if len(selected) >= MAX_LIVE_BLOCK_PRODUCTS:
+                            break
+                    if len(selected) >= MAX_LIVE_BLOCK_PRODUCTS:
+                        break
+        lines = ["LIVE CATALOGUE (authoritative for current price and availability):"]
+        if not selected:
+            lines.append("- No active live product data was returned.")
+        for p in selected:
+            price_txt = format_money(p.price) if p.price is not None else "not listed"
+            orig_txt = format_money(p.original_price) if p.original_price is not None else "none listed"
+            discount_txt = (
+                f"{_format_percent(p.discount_percent)}%"
+                if p.discount_percent is not None
+                else "none listed"
+            )
+            stock_txt = "in stock" if p.in_stock else "out of stock"
+            if p.in_stock and p.limited_stock:
+                stock_txt += " (limited stock)"
+            lines.append(
+                f"- {p.name} | Category: {p.category} | Current price: {price_txt} | "
+                f"Original price: {orig_txt} | Discount: {discount_txt} | Stock: {stock_txt}"
+            )
+        for key in matched_keys:
+            if key not in by_key:
+                lines.append(
+                    f"- {matcher.display_name(key)}: not in the active live catalogue; "
+                    "current price/availability cannot be verified."
+                )
+        return "\n".join(lines)
+
+    def _structured_answer(
+        self,
+        message: str,
+        resolution: Resolution,
+        snapshot: CatalogSnapshot,
+        matcher: ProductMatcher,
+    ) -> Optional[Tuple[str, bool]]:
+        lowered = message.lower()
+        if "cookie" in lowered:
+            return (
+                "Yes. Cookies are used to enhance user experience and site navigation. "
+                "Disabling cookies may affect some website functionality.",
+                True,
+            )
+
+        keys = resolution.products
+        by_key = snapshot.by_key()
+        intent_text = resolution.intent_text or message
+        compare_intent = bool(COMPARISON_INTENT_RE.search(intent_text))
+        price_intent = bool(PRICE_INTENT_RE.search(intent_text))
+        stock_intent = bool(STOCK_INTENT_RE.search(intent_text))
+        original_intent = bool(ORIGINAL_PRICE_RE.search(intent_text))
+        discount_intent = bool(DISCOUNT_INTENT_RE.search(intent_text))
+        descriptive_intent = bool(DESCRIPTIVE_INTENT_RE.search(intent_text))
+        price_or_stock = original_intent or discount_intent or price_intent or stock_intent
+
+        # Comparisons of multiple catalogue products.
+        if keys and compare_intent and len(keys) >= 2 and not descriptive_intent:
+            if not snapshot.available:
+                names = _join_names([matcher.display_name(k) for k in keys])
+                return self._live_unavailable_answer(names), False
+            live_products: List[LiveProduct] = []
+            missing: List[str] = []
+            for key in keys:
+                product = by_key.get(key)
+                if product is None or product.price is None:
+                    missing.append(matcher.display_name(key))
+                else:
+                    live_products.append(product)
+            if missing:
+                return (
+                    f"I can't verify the current price of {_join_names(missing)} from the live "
+                    "product catalogue right now, so I can't compare them accurately."
+                ), False
+            lines = []
+            for product in live_products:
+                lines.append(
+                    f"- {product.name}: {format_money(product.price)} "
+                    f"({'in stock' if product.in_stock else 'out of stock'})"
+                )
+            highest = max(product.price for product in live_products)
+            top = [p.name for p in live_products if p.price == highest]
+            if len({p.price for p in live_products}) == 1:
+                verdict = "They are all the same price."
+            elif len(top) == 1:
+                verdict = f"{top[0]} costs more."
+            else:
+                verdict = f"{_join_names(top)} are tied for the highest price."
+            answer = "Based on the live product catalogue:\n" + "\n".join(lines) + "\n" + verdict
+            return answer, True
+
+        # Specific product(s) price/stock questions (descriptive questions use KB + live context).
+        if keys and price_or_stock and not descriptive_intent:
+            if len(keys) > 1:
+                if not snapshot.available:
+                    return self._live_unavailable_answer(_join_names([matcher.display_name(k) for k in keys])), False
+                lines = []
+                missing = []
+                for key in keys:
+                    product = by_key.get(key)
+                    if product is None or product.price is None:
+                        missing.append(matcher.display_name(key))
+                        continue
+                    price_txt = format_money(product.price)
+                    stock_txt = "in stock" if product.in_stock else "out of stock"
+                    extra = ""
+                    if original_intent and product.original_price is not None:
+                        extra = f" (original price {format_money(product.original_price)})"
+                    lines.append(f"- {product.name}: {price_txt}{extra}, {stock_txt}")
+                answer = "Based on the live product catalogue:\n" + "\n".join(lines)
+                if missing:
+                    answer += (
+                        f"\nI can't verify the current price or availability of {_join_names(missing)} "
+                        "from the live product catalogue right now."
+                    )
+                    return answer, bool(lines)
+                return answer, True
+
+            key = keys[0]
+            name = matcher.display_name(key)
+            if not snapshot.available:
+                return self._live_unavailable_answer(name), False
+            product = by_key.get(key)
+            if product is None:
+                return (
+                    f"{name} is not listed in the active live product catalogue, so I can't "
+                    "verify its current price or availability."
+                ), False
+            if product.price is None:
+                return (
+                    f"The live product catalogue does not list a current price for {product.name}, "
+                    "so I can't verify its price right now."
+                ), False
+            price_txt = format_money(product.price)
+            stock_txt = "in stock" if product.in_stock else "out of stock"
+            if stock_txt == "in stock" and product.limited_stock:
+                stock_txt += " (limited stock)"
+
+            if original_intent:
+                if product.original_price is not None:
+                    return (
+                        f"The original price of {product.name} is {format_money(product.original_price)}. "
+                        f"The current price is {price_txt}."
+                    ), True
+                return (
+                    f"The live catalogue does not list a separate original price for {product.name}. "
+                    f"The current price is {price_txt}."
+                ), True
+
+            if discount_intent:
+                if product.original_price is not None and product.original_price > product.price:
+                    saving = product.original_price - product.price
+                    discount_txt = ""
+                    if product.discount_percent is not None:
+                        discount_txt = f" The catalogue lists a {_format_percent(product.discount_percent)}% discount."
+                    return (
+                        f"Based on the live catalogue, {product.name} is currently {price_txt} "
+                        f"(original price {format_money(product.original_price)}), so you save "
+                        f"{format_money(saving)}.{discount_txt}"
+                    ), True
+                return (
+                    f"The live catalogue does not list a current discount for {product.name}. "
+                    f"The current price is {price_txt}."
+                ), True
+
+            if price_intent:
+                answer = f"The current price of {product.name} is {price_txt}."
+                if product.original_price is not None:
+                    answer += f" Original price: {format_money(product.original_price)}."
+                answer += f" It is currently {stock_txt}."
+                return answer, True
+
+            # stock-only intent
+            answer = f"{product.name} is currently {stock_txt} according to the live product catalogue."
+            return answer, True
+
+        listing_intent = bool(
+            CATALOGUE_LIST_RE.search(message)
+            and LIST_QUERY_RE.search(message)
+            and not descriptive_intent
+        )
+
+        # Catalogue-wide price/stock or product-list questions without a specific product.
+        if (price_or_stock or listing_intent) and not descriptive_intent and not keys:
+            if CATALOGUE_LIST_RE.search(message) and LIST_QUERY_RE.search(message):
+                if not snapshot.available:
+                    return self._live_unavailable_answer(), False
+                products = list(snapshot.products)
+                cat_filtered = []
+                normalized_message = unicodedata.normalize("NFKC", lowered)
+                for product in products:
+                    cat = product.category.lower()
+                    if cat and (
+                        cat in normalized_message
+                        or cat.replace("care", " care") in normalized_message
+                    ):
+                        cat_filtered.append(product)
+                selected = cat_filtered or products
+                if not selected:
+                    return "The live product catalogue currently lists no active products.", True
+                lines = []
+                for product in selected:
+                    price_txt = (
+                        format_money(product.price) if product.price is not None else "price not listed"
+                    )
+                    stock_txt = "in stock" if product.in_stock else "out of stock"
+                    if product.in_stock and product.limited_stock:
+                        stock_txt += " (limited stock)"
+                    lines.append(f"- {product.name}: {price_txt}, {stock_txt}")
+                return "According to the current live product catalogue:\n" + "\n".join(lines), True
+            if stock_intent and not price_intent:
+                # e.g. "What is in stock?" — show the live stock status catalogue-wide.
+                if not snapshot.available:
+                    return self._live_unavailable_answer(), False
+                if not snapshot.products:
+                    return "The live product catalogue currently lists no active products.", True
+                lines = []
+                for product in snapshot.products:
+                    stock_txt = "in stock" if product.in_stock else "out of stock"
+                    lines.append(f"- {product.name}: {stock_txt}")
+                return "According to the current live product catalogue:\n" + "\n".join(lines), True
+
+        return None
+
+    # ---------- Retrieval / generation preparation ----------
+    def _retrieve_with_retry(self, query: str) -> list[dict]:
+        docs = retrieve(query, top_k=self.top_k)
+        if docs:
+            return docs
+        metrics.inc("retrieval_retries")
+        broader_top_k = max(self.top_k, 8)
+        docs = retrieve(
+            query,
+            top_k=broader_top_k,
+            distance_threshold=BROADER_DISTANCE_THRESHOLD,
+            broader=True,
+        )
+        if not docs:
+            metrics.inc("retrieval_empty")
+        return docs
+
+    def _prepare(self, request: ChatRequest) -> Prepared:
         session_id = request.session_id or str(uuid.uuid4())
         history = memory.get_history(session_id)
 
         conversational_reply = self._check_conversational_intent(request.message)
         if conversational_reply:
-            memory.add_message(session_id, "user", request.message)
-            memory.add_message(session_id, "assistant", conversational_reply)
-            return ChatResponse(answer=conversational_reply, sources_found=True, session_id=session_id)
+            return Prepared(
+                session_id=session_id,
+                kind="answer",
+                answer=conversational_reply,
+                sources_found=False,
+                question=request.message,
+            )
 
-        if self._history_question(request.message) and not history:
-            fallback_answer = self._fallback_answer()
-            memory.add_message(session_id, "user", request.message)
-            memory.add_message(session_id, "assistant", fallback_answer)
-            return ChatResponse(answer=fallback_answer, sources_found=False, session_id=session_id)
+        snapshot = get_live_catalog()
+        matcher = build_matcher(snapshot)
 
-        search_query = self._resolve_search_query(request.message, history)
-        if search_query is None:
-            fallback_answer = self._fallback_answer()
-            memory.add_message(session_id, "user", request.message)
-            memory.add_message(session_id, "assistant", fallback_answer)
-            return ChatResponse(answer=fallback_answer, sources_found=False, session_id=session_id)
+        if self._history_question(request.message):
+            return Prepared(
+                session_id=session_id,
+                kind="answer",
+                answer=self._answer_history_question(history, matcher),
+                sources_found=False,
+                question=request.message,
+            )
 
-        documents = retrieve(search_query, top_k=self.top_k)
+        resolution = self._resolve_request(request.message, history, matcher)
+        if resolution.clarify:
+            return Prepared(
+                session_id=session_id,
+                kind="answer",
+                answer=resolution.clarify,
+                sources_found=False,
+                question=request.message,
+            )
 
-        if not documents:
-            fallback_answer = self._fallback_answer()
-            memory.add_message(session_id, "user", request.message)
-            memory.add_message(session_id, "assistant", fallback_answer)
-            return ChatResponse(answer=fallback_answer, sources_found=False, session_id=session_id)
+        structured = self._structured_answer(request.message, resolution, snapshot, matcher)
+        if structured is not None:
+            answer, found = structured
+            return Prepared(
+                session_id=session_id,
+                kind="answer",
+                answer=answer,
+                sources_found=found,
+                question=request.message,
+            )
 
-        structured_answer = self._structured_answer(request.message, documents, search_query)
-        if structured_answer:
-            memory.add_message(session_id, "user", request.message)
-            memory.add_message(session_id, "assistant", structured_answer)
-            return ChatResponse(answer=structured_answer, sources_found=True, session_id=session_id)
+        docs = self._retrieve_with_retry(resolution.query)
+        if not docs:
+            return Prepared(
+                session_id=session_id,
+                kind="answer",
+                answer=self._fallback_answer(),
+                sources_found=False,
+                question=request.message,
+            )
 
-        context = _build_context(documents)
+        live_block = self._build_live_block(snapshot, matcher, resolution.products, docs)
+        context = _build_context(docs, live_block)
+        return Prepared(
+            session_id=session_id,
+            kind="generate",
+            question=request.message,
+            context=context,
+            history=history,
+            sources_found=True,
+            answer="",
+        )
+
+    # ---------- Public API ----------
+    def ask(self, request: ChatRequest) -> ChatResponse:
+        prepared = self._prepare(request)
+        if prepared.kind == "answer":
+            memory.add_message(prepared.session_id, "user", request.message)
+            memory.add_message(prepared.session_id, "assistant", prepared.answer)
+            return ChatResponse(
+                answer=prepared.answer,
+                sources_found=prepared.sources_found,
+                session_id=prepared.session_id,
+            )
 
         try:
-            answer = generate(question=request.message, context=context, history=history)
-            memory.add_message(session_id, "user", request.message)
-            memory.add_message(session_id, "assistant", answer)
-            return ChatResponse(answer=answer, sources_found=True, session_id=session_id)
+            answer = generate(
+                question=prepared.question,
+                context=prepared.context,
+                history=prepared.history,
+            )
         except Exception:
-            error_answer = "The AI inference service is currently unavailable. Please check the API configuration and try again."
-            return ChatResponse(answer=error_answer, sources_found=True, session_id=session_id)
+            metrics.inc("llm_failures")
+            return ChatResponse(
+                answer=self._friendly_error_answer(),
+                sources_found=False,
+                session_id=prepared.session_id,
+            )
+
+        answer = str(answer or "").strip()
+        found = prepared.sources_found
+        if not answer:
+            answer = self._fallback_answer()
+            found = False
+        elif self._answer_is_unavailable(answer):
+            found = False
+        memory.add_message(prepared.session_id, "user", request.message)
+        memory.add_message(prepared.session_id, "assistant", answer)
+        return ChatResponse(answer=answer, sources_found=found, session_id=prepared.session_id)
 
     def stream(self, request: ChatRequest):
         """Yield chat events while preserving the existing conversation contract."""
-        session_id = request.session_id or str(uuid.uuid4())
-        history = memory.get_history(session_id)
+        prepared = self._prepare(request)
+        session_id = prepared.session_id
 
-        conversational_reply = self._check_conversational_intent(request.message)
-        if conversational_reply:
-            yield from self._stream_complete(session_id, request.message, conversational_reply, True)
+        if prepared.kind == "answer":
+            yield from self._stream_complete(
+                session_id, request.message, prepared.answer, prepared.sources_found
+            )
             return
 
-        if self._history_question(request.message) and not history:
-            yield from self._stream_complete(session_id, request.message, self._fallback_answer(), False)
-            return
-
-        search_query = self._resolve_search_query(request.message, history)
-        if search_query is None:
-            yield from self._stream_complete(session_id, request.message, self._fallback_answer(), False)
-            return
-
-        documents = retrieve(search_query, top_k=self.top_k)
-        if not documents:
-            yield from self._stream_complete(session_id, request.message, self._fallback_answer(), False)
-            return
-
-        structured_answer = self._structured_answer(request.message, documents, search_query)
-        if structured_answer:
-            yield from self._stream_complete(session_id, request.message, structured_answer, True)
-            return
-
-        context = _build_context(documents)
-        yield {"type": "meta", "session_id": session_id, "sources_found": True}
-        answer_parts = []
+        answer_parts: List[str] = []
+        sent_meta = False
         try:
-            for token in generate_stream(question=request.message, context=context, history=history):
+            for token in generate_stream(
+                question=prepared.question,
+                context=prepared.context,
+                history=prepared.history,
+            ):
+                if token is None:
+                    continue
+                token = str(token)
+                if not token:
+                    continue
+                if not sent_meta:
+                    yield {"type": "meta", "session_id": session_id, "sources_found": True}
+                    sent_meta = True
                 answer_parts.append(token)
                 yield {"type": "token", "content": token}
-            answer = "".join(answer_parts)
+
+            if not answer_parts:
+                # Empty model stream: never silently return nothing (B3/C1).
+                fallback = self._fallback_answer()
+                memory.add_message(session_id, "user", request.message)
+                memory.add_message(session_id, "assistant", fallback)
+                yield {"type": "meta", "session_id": session_id, "sources_found": False}
+                yield {"type": "token", "content": fallback}
+                yield {"type": "done"}
+                return
+
+            answer = "".join(answer_parts).strip()
+            if not answer:
+                fallback = self._fallback_answer()
+                memory.add_message(session_id, "user", request.message)
+                memory.add_message(session_id, "assistant", fallback)
+                yield {"type": "meta", "session_id": session_id, "sources_found": False}
+                yield {"type": "token", "content": fallback}
+                yield {"type": "done"}
+                return
+
+            found = not self._answer_is_unavailable(answer)
             memory.add_message(session_id, "user", request.message)
             memory.add_message(session_id, "assistant", answer)
+            if not found:
+                yield {"type": "meta", "session_id": session_id, "sources_found": False}
             yield {"type": "done"}
         except Exception:
-            error_answer = "The AI inference service is currently unavailable. Please check the API configuration and try again."
-            yield {"type": "error", "content": error_answer}
+            metrics.inc("llm_failures")
+            if not sent_meta:
+                yield {"type": "meta", "session_id": session_id, "sources_found": False}
+            yield {"type": "error", "content": self._friendly_error_answer()}
 
     def _stream_complete(self, session_id: str, question: str, answer: str, sources_found: bool):
         memory.add_message(session_id, "user", question)
@@ -284,5 +890,6 @@ class RAGService:
 
     def reset_session(self, session_id: str) -> None:
         memory.clear(session_id)
+
 
 rag_service = RAGService()

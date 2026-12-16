@@ -7,9 +7,9 @@
  *   POST /chat/reset   { session_id }
  *
  * No mock replies and no fixture products: every answer, price and availability
- * value shown in the UI comes from the API response. Product cards render only
- * when the response carries real product data (see
- * doc-agent/Lumeluxe-Audit/09-STAGE-2-IMPLEMENTATION-REPORT.md §6).
+ * value shown in the UI comes from the API response. Phase 1 product answers
+ * are text-only (D6): no product cards are rendered (see
+ * doc-agent/Lumeluxe-Audit/11-STAGE-3-INTEGRATION-REPORT.md).
  */
 const CONFIG = {
   API_URL: (function () {
@@ -20,12 +20,15 @@ const CONFIG = {
     return 'https://lumeluxe-chatbot-6fe84.containers.snapdeploy.app';
   })(),
   SESSION_KEY: 'lumeluxe_chat_session_id',
+  PENDING_RESETS_KEY: 'lumeluxe_chat_pending_resets',
+  MAX_PENDING_RESETS: 10,
+  RESET_MAX_ATTEMPTS: 3,
+  RESET_RETRY_DELAYS_MS: [2000, 5000, 10000],
   MAX_MESSAGE: 500,
   HEALTH_TIMEOUT_MS: 8000,
   REQUEST_TIMEOUT_MS: 60000,
   IDLE_TIMEOUT_MS: 20000,
   RATE_COOLDOWN_S: 15,
-  MAX_PRODUCT_CARDS: 3,
 };
 
 const COPY = {
@@ -33,17 +36,21 @@ const COPY = {
   ready: 'Online',
   waking: 'Waking up',
   offline: 'Offline',
-  error: 'Offline',
+  error: 'Online',
   stripConnecting: 'Connecting to the assistant…',
   stripWaking: 'The assistant is waking up. This can take up to a minute.',
   stripError: 'Something went wrong. Please try again.',
   stripOffline: 'You appear to be offline. Check your connection.',
   stripRate: 'You are sending messages a little too quickly. Please wait a moment.',
   thinking: 'Checking the store information…',
-  stopped: 'Response stopped.',
+  stopped: 'Response stopped — this answer is incomplete.',
+  incomplete: 'This response was interrupted and may be incomplete.',
   empty: 'I could not find that in the store information. Our team can help on WhatsApp.',
+  emptyStream: 'No response was received. Please try again.',
   genericError: 'Something went wrong. Please try again.',
   wakingError: 'The assistant is still waking up. Please try again in a moment.',
+  sourceNote: 'Based on store information',
+  timeout: 'The response took too long. Please try again.',
   tooLong: 'Please keep your message under ' + 500 + ' characters.',
 };
 
@@ -62,6 +69,10 @@ const state = {
   lastUserText: '',
   confirmReset: false,
   followScroll: true,
+  resetting: false,
+  resetFlushTimer: null,
+  resetLockedScrollY: 0,
+  scrollLocked: false,
 };
 
 // ---------- DOM ----------
@@ -106,7 +117,8 @@ function sanitizeUrl(url) {
   if (!raw) return null;
   try {
     const u = new URL(raw, window.location.origin);
-    if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
+    if (u.protocol === 'https:') return u.href;
+    if (u.protocol === 'http:' && u.origin === window.location.origin) return u.href;
   } catch {}
   return null;
 }
@@ -131,6 +143,94 @@ function getOrCreateSession() {
   state.sessionId = existing || newSessionId();
   saveSession(state.sessionId);
   return state.sessionId;
+}
+
+// ---------- Pending old-session resets (C2) ----------
+// Start over never reuses the old ID and never claims the server deleted data
+// it did not confirm. Old session IDs are queued locally (session IDs only,
+// never message content) and reset with bounded retries when online.
+let pendingResetCache = null;
+
+function isValidSessionId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
+}
+
+function loadPendingResets() {
+  if (pendingResetCache) return pendingResetCache;
+  let list = [];
+  try {
+    const raw = localStorage.getItem(CONFIG.PENDING_RESETS_KEY);
+    if (raw) list = JSON.parse(raw);
+  } catch {}
+  if (!Array.isArray(list)) list = [];
+  list = list
+    .filter((item) => item && isValidSessionId(item.session_id))
+    .map((item) => ({
+      session_id: item.session_id,
+      attempts: Number.isFinite(item.attempts) ? item.attempts : 0,
+    }))
+    .slice(-CONFIG.MAX_PENDING_RESETS);
+  pendingResetCache = list;
+  return list;
+}
+
+function savePendingResets(list) {
+  pendingResetCache = list.slice(-CONFIG.MAX_PENDING_RESETS);
+  try {
+    if (pendingResetCache.length) {
+      localStorage.setItem(CONFIG.PENDING_RESETS_KEY, JSON.stringify(pendingResetCache));
+    } else {
+      localStorage.removeItem(CONFIG.PENDING_RESETS_KEY);
+    }
+  } catch {}
+}
+
+function queuePendingReset(sessionId) {
+  if (!isValidSessionId(sessionId)) return;
+  const list = loadPendingResets();
+  if (!list.some((item) => item.session_id === sessionId)) {
+    list.push({ session_id: sessionId, attempts: 0 });
+  }
+  savePendingResets(list);
+}
+
+async function sendResetRequest(sessionId) {
+  const res = await fetch(CONFIG.API_URL + '/chat/reset', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId }),
+    keepalive: true,
+  });
+  if (!res.ok) throw new Error('reset_failed');
+  return true;
+}
+
+async function flushPendingResets() {
+  if (state.resetting || !isOnline()) return;
+  const list = loadPendingResets();
+  if (!list.length) return;
+  state.resetting = true;
+  const remaining = [];
+  let failed = false;
+  for (const item of list) {
+    try {
+      await sendResetRequest(item.session_id);
+    } catch {
+      item.attempts = (item.attempts || 0) + 1;
+      if (item.attempts < CONFIG.RESET_MAX_ATTEMPTS) {
+        remaining.push(item);
+        failed = true;
+      }
+    }
+  }
+  state.resetting = false;
+  savePendingResets(remaining);
+  if (failed && remaining.length) {
+    const nextAttempt = Math.min.apply(null, remaining.map((item) => item.attempts));
+    const delay = CONFIG.RESET_RETRY_DELAYS_MS[Math.min(nextAttempt - 1, CONFIG.RESET_RETRY_DELAYS_MS.length - 1)];
+    clearTimeout(state.resetFlushTimer);
+    state.resetFlushTimer = setTimeout(() => { flushPendingResets(); }, delay);
+  }
 }
 
 // ---------- Safe Markdown ----------
@@ -225,99 +325,19 @@ function insertMessageNode(node) {
 function showWelcome(show) { if (welcomeEl) welcomeEl.hidden = !show; }
 function hasConversation() { return state.messages.some((m) => m.role === 'user' || m.role === 'assistant'); }
 
-function makePlaceholderTile() {
-  const tile = document.createElement('div');
-  tile.className = 'll-product-card__placeholder';
-  tile.setAttribute('aria-hidden', 'true');
-  tile.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 8h3l1.5-2h7L17 8h3v11H4V8z" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="13" r="3" stroke="currentColor" stroke-width="1.5"/></svg>';
-  return tile;
-}
-
-/**
- * Product card. Renders only real fields supplied by the API response.
- * Missing values are omitted, never invented. A card without a safe product
- * URL is rendered as a static block instead of a dead link.
- */
-function buildProductCard(product) {
-  if (!product || typeof product !== 'object' || !product.name) return null;
-  const url = sanitizeUrl(product.url);
-  const card = document.createElement(url ? 'a' : 'div');
-  card.className = 'll-product-card';
-  if (url) {
-    card.href = url;
-    card.target = '_blank';
-    card.rel = 'noopener noreferrer';
-    card.setAttribute('aria-label', product.name + ' — view product');
+function setSourceNote(refs, found) {
+  if (!refs || !refs.bubble) return;
+  let note = refs.bubble.querySelector('.ll-msg__source');
+  if (found === true) {
+    if (!note) {
+      note = document.createElement('p');
+      note.className = 'll-msg__source';
+      note.textContent = COPY.sourceNote;
+      refs.bubble.appendChild(note);
+    }
+  } else if (note) {
+    note.remove();
   }
-
-  const media = document.createElement('div');
-  media.className = 'll-product-card__media';
-  const imageUrl = sanitizeUrl(product.image);
-  if (imageUrl) {
-    const img = document.createElement('img');
-    img.src = imageUrl;
-    img.alt = product.name;
-    img.loading = 'lazy';
-    img.decoding = 'async';
-    img.addEventListener('error', () => { img.replaceWith(makePlaceholderTile()); }, { once: true });
-    media.appendChild(img);
-  } else {
-    media.appendChild(makePlaceholderTile());
-  }
-
-  const body = document.createElement('div');
-  body.className = 'll-product-card__body';
-
-  const name = document.createElement('p');
-  name.className = 'll-product-card__name';
-  name.textContent = product.name;
-  body.appendChild(name);
-
-  if (product.description) {
-    const desc = document.createElement('p');
-    desc.className = 'll-product-card__meta';
-    desc.textContent = String(product.description);
-    body.appendChild(desc);
-  }
-
-  const row = document.createElement('div');
-  row.className = 'll-product-card__row';
-  if (product.price !== undefined && product.price !== null && product.price !== '') {
-    const price = document.createElement('span');
-    price.className = 'll-product-card__price';
-    const currency = typeof product.currency === 'string' ? product.currency + ' ' : '';
-    price.textContent = typeof product.price === 'number'
-      ? currency + product.price.toLocaleString()
-      : String(product.price);
-    row.appendChild(price);
-  }
-  if (product.originalPrice && product.originalPrice !== product.price) {
-    const old = document.createElement('span');
-    old.className = 'll-product-card__price-old';
-    const currency = typeof product.currency === 'string' ? product.currency + ' ' : '';
-    old.textContent = typeof product.originalPrice === 'number'
-      ? currency + product.originalPrice.toLocaleString()
-      : String(product.originalPrice);
-    row.appendChild(old);
-  }
-  if (product.availability) {
-    const stock = document.createElement('span');
-    const stateClass = product.availabilityState === 'out' ? 'is-out' : product.availabilityState === 'low' ? 'is-low' : 'is-in';
-    stock.className = 'll-product-card__stock ' + stateClass;
-    stock.textContent = String(product.availability);
-    row.appendChild(stock);
-  }
-  if (row.childElementCount) body.appendChild(row);
-
-  if (url) {
-    const cta = document.createElement('span');
-    cta.className = 'll-product-card__cta';
-    cta.innerHTML = 'View product <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M7 17L17 7M8 7h9v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-    body.appendChild(cta);
-  }
-
-  card.append(media, body);
-  return card;
 }
 
 function appendMessage(msg, { scroll = true } = {}) {
@@ -353,18 +373,15 @@ function appendMessage(msg, { scroll = true } = {}) {
     content.className = 'll-msg__content';
     content.innerHTML = renderMarkdown(msg.text || '');
     bubble.appendChild(content);
-    const products = Array.isArray(msg.products) ? msg.products : [];
-    products.slice(0, CONFIG.MAX_PRODUCT_CARDS).forEach((p) => {
-      const card = buildProductCard(p);
-      if (card) bubble.appendChild(card);
-    });
   }
 
   row.appendChild(bubble);
   insertMessageNode(row);
   showWelcome(false);
   if (scroll) scrollToBottom(state.followScroll ? false : true);
-  return { row, bubble, content };
+  const refs = { row, bubble, content };
+  if (msg.role === 'assistant') setSourceNote(refs, msg.sourcesFound === true);
+  return refs;
 }
 
 function appendTyping() {
@@ -418,7 +435,7 @@ function appendNotice(text, { retry = false, onRetry = null } = {}) {
 // ---------- Status / composer ----------
 function setStatus(next, detail) {
   state.status = next;
-  const dotState = (next === 'thinking' || next === 'streaming' || next === 'rate_limited') ? 'ready' : next;
+  const dotState = (next === 'thinking' || next === 'streaming' || next === 'rate_limited' || next === 'error') ? 'ready' : next;
   statusDot.dataset.status = dotState;
   statusText.textContent = {
     connecting: COPY.connecting,
@@ -474,16 +491,56 @@ function updateCounter() {
 }
 
 // ---------- Panel open / close ----------
+function lockBodyScroll() {
+  if (state.scrollLocked) return;
+  state.resetLockedScrollY = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
+  state.scrollLocked = true;
+  document.documentElement.classList.add('ll-scroll-locked');
+  document.body.classList.add('ll-scroll-locked');
+  document.body.style.top = '-' + state.resetLockedScrollY + 'px';
+}
+
+function unlockBodyScroll() {
+  if (!state.scrollLocked) return;
+  state.scrollLocked = false;
+  document.documentElement.classList.remove('ll-scroll-locked');
+  document.body.classList.remove('ll-scroll-locked');
+  document.body.style.top = '';
+  window.scrollTo(0, state.resetLockedScrollY);
+}
+
+function syncViewport() {
+  if (!isMobileSheet() || !state.open) {
+    panel.style.removeProperty('--ll-vv-height');
+    panel.style.removeProperty('--ll-vv-top');
+    return;
+  }
+  const vv = window.visualViewport;
+  if (vv) {
+    panel.style.setProperty('--ll-vv-height', Math.max(240, Math.round(vv.height)) + 'px');
+    panel.style.setProperty('--ll-vv-top', Math.round(vv.offsetTop) + 'px');
+  } else {
+    panel.style.removeProperty('--ll-vv-height');
+    panel.style.removeProperty('--ll-vv-top');
+  }
+  if (state.followScroll) {
+    requestAnimationFrame(() => scrollToBottom(true));
+  }
+}
+
 function syncModality() {
-  if (!state.open) return;
+  if (!state.open) { unlockBodyScroll(); return; }
   if (isMobileSheet()) {
     panel.setAttribute('aria-modal', 'true');
-    document.body.style.overflow = 'hidden';
+    lockBodyScroll();
     // The sheet covers the launcher; remove it from the tab order as well.
     launcher.hidden = true;
+    syncViewport();
   } else {
     panel.setAttribute('aria-modal', 'false');
-    document.body.style.overflow = '';
+    unlockBodyScroll();
+    panel.style.removeProperty('--ll-vv-height');
+    panel.style.removeProperty('--ll-vv-top');
     launcher.hidden = false;
   }
 }
@@ -496,7 +553,10 @@ function openPanel() {
   launcher.setAttribute('aria-expanded', 'true');
   launcher.setAttribute('aria-label', 'Close chat assistant');
   syncModality();
-  if (!state.healthTimer && state.status === 'connecting') startHealthCheck();
+  if (!state.healthTimer && isOnline() &&
+      (state.status === 'connecting' || state.status === 'waking' || state.status === 'offline')) {
+    startHealthCheck();
+  }
   const moveFocus = () => {
     if (isMobileSheet()) closeBtn.focus({ preventScroll: true });
     else input.focus({ preventScroll: true });
@@ -514,7 +574,9 @@ function closePanel() {
   panel.setAttribute('aria-modal', 'false');
   launcher.setAttribute('aria-expanded', 'false');
   launcher.setAttribute('aria-label', 'Open chat assistant');
-  document.body.style.overflow = '';
+  unlockBodyScroll();
+  panel.style.removeProperty('--ll-vv-height');
+  panel.style.removeProperty('--ll-vv-top');
   closeResetConfirm();
   showNewPill(false);
   launcher.focus({ preventScroll: true });
@@ -642,16 +704,21 @@ function stopStreaming() {
   }
 }
 
-function markStopped(msgObj, contentEl, acc) {
+function markIncomplete(msgObj, contentEl, acc, label) {
   if (!contentEl) return;
-  contentEl.innerHTML = renderMarkdown(acc || '') + '<p class="ll-msg__error">' + escapeHtml(COPY.stopped) + '</p>';
-  msgObj.text = acc || '';
+  contentEl.innerHTML = renderMarkdown(acc || '') + '<p class="ll-msg__error">' + escapeHtml(label || COPY.incomplete) + '</p>';
+  if (msgObj) msgObj.text = acc || '';
   contentEl.removeAttribute('aria-hidden');
+}
+
+function markStopped(msgObj, contentEl, acc) {
+  markIncomplete(msgObj, contentEl, acc, COPY.stopped);
   announce('Response stopped.');
 }
 
 async function runLiveResponse(text) {
   state.busy = true;
+  state.followScroll = true;
   panel.setAttribute('aria-busy', 'true');
   setStatus('thinking');
   syncComposer();
@@ -665,8 +732,10 @@ async function runLiveResponse(text) {
   let gotFirst = false;
   let acc = '';
   let msgObj = null;
+  let msgRefs = null;
   let contentEl = null;
-  let stopped = false;
+  let sourcesFound = false;
+  let streamError = null;
 
   const resetIdle = () => {
     clearTimeout(idleTimer);
@@ -719,6 +788,7 @@ async function runLiveResponse(text) {
     let buffer = '';
     resetIdle();
 
+    readLoop:
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -738,18 +808,23 @@ async function runLiveResponse(text) {
 
         if (payload.type === 'meta') {
           if (payload.session_id) { state.sessionId = payload.session_id; saveSession(payload.session_id); }
+          sourcesFound = payload.sources_found === true;
+          if (msgObj) {
+            msgObj.sourcesFound = sourcesFound;
+            setSourceNote(msgRefs, sourcesFound);
+          }
           continue;
         }
-        if (payload.type === 'token' || payload.type === 'error') {
+        if (payload.type === 'token') {
           if (!gotFirst) {
             gotFirst = true;
             removeTyping();
             setStatus('streaming');
             state.streaming = true;
             syncComposer();
-            msgObj = { id: uid(), role: 'assistant', text: '' };
-            const refs = appendMessage(msgObj, { scroll: true });
-            contentEl = refs.content;
+            msgObj = { id: uid(), role: 'assistant', text: '', sourcesFound };
+            msgRefs = appendMessage(msgObj, { scroll: true });
+            contentEl = msgRefs.content;
             // Do not let every token reach the live region; announce once at the end.
             contentEl.setAttribute('aria-hidden', 'true');
           }
@@ -759,14 +834,27 @@ async function runLiveResponse(text) {
           scrollToBottom(false);
           continue;
         }
+        if (payload.type === 'error') {
+          streamError = String(payload.content || COPY.genericError);
+          try { await reader.cancel(); } catch {}
+          break readLoop;
+        }
         if (payload.type === 'done') continue;
       }
     }
 
     removeTyping();
+    if (streamError) {
+      if (gotFirst && contentEl && acc.length > 0) {
+        markIncomplete(msgObj, contentEl, acc, COPY.incomplete);
+      }
+      finish('error');
+      appendNotice(streamError, { retry: true, onRetry: retryLast });
+      return;
+    }
     if (!gotFirst) {
       finish('ready');
-      appendNotice(COPY.empty);
+      appendNotice(COPY.emptyStream, { retry: true, onRetry: retryLast });
       return;
     }
     if (contentEl && contentEl.getAttribute('aria-hidden') === 'true') contentEl.removeAttribute('aria-hidden');
@@ -775,49 +863,54 @@ async function runLiveResponse(text) {
     scrollToBottom(false);
     announce('Assistant response received.');
   } catch (err) {
-    const aborted = err && (err.name === 'AbortError' || /abort|stopped|timeout|idle/i.test(String(err && err.message)));
+    const reasonMsg = String((controller.signal.reason && controller.signal.reason.message) || '');
+    const userStopped = reasonMsg === 'stopped' || /stopped/i.test(String(err && err.message));
+    const timedOut = reasonMsg === 'timeout' || reasonMsg === 'idle' || /timeout|idle/i.test(String(err && err.message));
     removeTyping();
-    if (gotFirst) {
-      stopped = aborted && acc.length > 0;
-      if (contentEl) contentEl.removeAttribute('aria-hidden');
-      if (stopped) {
-        markStopped(msgObj, contentEl, acc);
-        finish('ready');
-        return;
-      }
-      finish('ready');
-      if (aborted) {
-        appendNotice(COPY.genericError, { retry: true, onRetry: retryLast });
+    if (gotFirst && acc.length > 0 && contentEl && msgObj) {
+      markIncomplete(msgObj, contentEl, acc, userStopped ? COPY.stopped : COPY.incomplete);
+      finish(userStopped ? 'ready' : 'error');
+      if (userStopped) {
+        appendNotice(COPY.stopped, { retry: true, onRetry: retryLast });
+      } else {
+        appendNotice(timedOut ? COPY.timeout : COPY.genericError, { retry: true, onRetry: retryLast });
       }
       return;
     }
     finish(null);
-    if (aborted) {
-      // Stopped or timed out before any text arrived.
-      appendNotice(COPY.stopped);
+    if (userStopped) {
+      // Stopped before any text arrived; a retry starts a fresh response.
+      appendNotice(COPY.stopped, { retry: true, onRetry: retryLast });
       setStatus('ready');
       return;
     }
-    if (!isOnline()) { setStatus('offline'); appendNotice(COPY.stripOffline); return; }
+    if (!isOnline()) { setStatus('offline'); appendNotice(COPY.stripOffline, { retry: true, onRetry: retryLast }); return; }
     setStatus('error');
-    appendNotice(COPY.genericError, { retry: true, onRetry: retryLast });
+    appendNotice(timedOut ? COPY.timeout : COPY.genericError, { retry: true, onRetry: retryLast });
   }
 }
 
+function removeLastNotice() {
+  const notices = messagesEl.querySelectorAll('.ll-notice');
+  if (notices.length) notices[notices.length - 1].remove();
+}
+
 function retryLast() {
-  const last = messagesEl.lastElementChild;
-  if (last && last.classList.contains('ll-notice')) last.remove();
-  if (state.lastUserText) {
-    const lastMsg = state.messages[state.messages.length - 1];
-    if (lastMsg && lastMsg.role === 'user' && lastMsg.text === state.lastUserText) {
-      state.busy = false;
-      state.streaming = false;
-      runLiveResponse(state.lastUserText);
-    } else {
-      handleSend(state.lastUserText);
-    }
+  if (!state.lastUserText) { startHealthCheck(); return; }
+  removeLastNotice();
+  const lastMsg = state.messages[state.messages.length - 1];
+  if (lastMsg && lastMsg.role === 'assistant') {
+    state.messages.pop();
+    const row = messagesEl.querySelector('[data-id="' + lastMsg.id + '"]');
+    if (row) row.remove();
+  }
+  const tail = state.messages[state.messages.length - 1];
+  if (tail && tail.role === 'user' && tail.text === state.lastUserText) {
+    state.busy = false;
+    state.streaming = false;
+    runLiveResponse(state.lastUserText);
   } else {
-    startHealthCheck();
+    handleSend(state.lastUserText);
   }
 }
 
@@ -842,6 +935,7 @@ async function resetConversation() {
   state.busy = false;
   state.streaming = false;
   state.abort = null;
+  state.lastUserText = '';
   panel.setAttribute('aria-busy', 'false');
   state.messages = [];
   Array.from(messagesEl.children).forEach((ch) => {
@@ -851,18 +945,16 @@ async function resetConversation() {
   showNewPill(false);
   state.followScroll = true;
 
-  const old = state.sessionId;
-  state.sessionId = newSessionId();
-  saveSession(state.sessionId);
+  const old = state.sessionId || loadSession();
+  let nextId = newSessionId();
+  while (nextId === old) nextId = newSessionId();
+  state.sessionId = nextId;
+  saveSession(nextId);
 
-  if (old) {
-    try {
-      fetch(CONFIG.API_URL + '/chat/reset', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: old }),
-      }).catch(() => {});
-    } catch {}
+  // Queue the old session reset locally; retry with bounds when online.
+  if (old && old !== nextId) {
+    queuePendingReset(old);
+    if (isOnline()) flushPendingResets().catch(() => {});
   }
 
   setStatus(isOnline() ? 'ready' : 'offline');
@@ -870,7 +962,7 @@ async function resetConversation() {
   updateCounter();
   syncComposer();
   messagesEl.scrollTop = 0;
-  announce('Conversation cleared.');
+  announce('Conversation cleared. New session started.');
   if (!isMobileSheet()) input.focus({ preventScroll: true });
 }
 
@@ -920,13 +1012,25 @@ function bindEvents() {
     closePanel();
   });
 
-  window.addEventListener('online', () => { if (state.status === 'offline') startHealthCheck(); });
+  window.addEventListener('online', () => {
+    if (state.status === 'offline') startHealthCheck();
+    flushPendingResets().catch(() => {});
+  });
   window.addEventListener('offline', () => setStatus('offline'));
-  window.addEventListener('resize', syncModality);
+  window.addEventListener('resize', () => { syncModality(); syncViewport(); });
+  window.addEventListener('orientationchange', () => { syncModality(); syncViewport(); });
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewport);
+    window.visualViewport.addEventListener('scroll', syncViewport);
+  }
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.open && (state.status === 'waking' || state.status === 'offline')) {
       startHealthCheck();
+    }
+    if (document.visibilityState === 'visible' && isOnline()) {
+      flushPendingResets().catch(() => {});
     }
   });
 }
@@ -939,6 +1043,7 @@ function init() {
   bindEvents();
   setStatus(isOnline() ? 'connecting' : 'offline');
   syncComposer();
+  if (isOnline()) flushPendingResets().catch(() => {});
 
   // Health check once when idle. No polling on the closed launcher.
   if ('requestIdleCallback' in window) {

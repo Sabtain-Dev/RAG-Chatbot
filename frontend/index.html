@@ -3,9 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="description" content="LumeLuxe AI Assistant — product guidance, prices, and store help.">
+    <meta name="description" content="LumeLuxe Assistant — product guidance, prices, and store help.">
     <meta name="theme-color" content="#1c1917">
-    <title>LumeLuxe AI Assistant</title>
+    <title>LumeLuxe Assistant</title>
     <link rel="icon" type="image/jpeg" href="lumeluxe-chatbot-logo.jpeg">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -21,7 +21,7 @@
         <div class="demo-page__inner">
             <p class="demo-page__eyebrow">LumeLuxe</p>
             <h1 class="demo-page__title">Beauty, thoughtfully gathered.</h1>
-            <p class="demo-page__copy">This standalone page hosts the redesigned LumeLuxe AI Assistant for Stage 2 review. Use the launcher in the corner to open the assistant.</p>
+            <p class="demo-page__copy">This standalone page hosts the redesigned LumeLuxe Assistant for review. Use the launcher in the corner to open the assistant.</p>
         </div>
     </div>
 
@@ -69,7 +69,7 @@
                 </div>
             </header>
 
-            <div id="ll-chat-status-strip" class="ll-chat-status-strip" role="status" aria-live="polite" hidden>
+            <div id="ll-chat-status-strip" class="ll-chat-status-strip" role="status" aria-live="polite" aria-atomic="true" hidden>
                 <span class="ll-chat-status-strip__dot" aria-hidden="true"></span>
                 <p id="ll-chat-status-strip-text" class="ll-chat-status-strip__text"></p>
                 <button id="ll-chat-retry" class="ll-chat-link-btn" type="button" hidden>Retry</button>
@@ -86,16 +86,16 @@
                     <h2 class="ll-chat-welcome__title">How can I help you today?</h2>
                     <p class="ll-chat-welcome__body">Ask about products, prices, delivery, or what suits your skin.</p>
                     <div class="ll-chat-prompts" role="group" aria-label="Suggested questions">
-                        <button type="button" class="ll-chat-prompt" data-prompt="Which products help with acne?">
-                            <span class="ll-chat-prompt__text">Which products help with acne?</span>
+                        <button type="button" class="ll-chat-prompt" data-prompt="What are the benefits of your skin care products?">
+                            <span class="ll-chat-prompt__text">What are the benefits of your skin care products?</span>
                             <svg class="ll-chat-prompt__arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M7 17L17 7M8 7h9v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
                         </button>
-                        <button type="button" class="ll-chat-prompt" data-prompt="What are the delivery charges?">
-                            <span class="ll-chat-prompt__text">What are the delivery charges?</span>
+                        <button type="button" class="ll-chat-prompt" data-prompt="What hair care products do you have?">
+                            <span class="ll-chat-prompt__text">What hair care products do you have?</span>
                             <svg class="ll-chat-prompt__arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M7 17L17 7M8 7h9v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
                         </button>
-                        <button type="button" class="ll-chat-prompt" data-prompt="How do I choose a serum?">
-                            <span class="ll-chat-prompt__text">How do I choose a serum?</span>
+                        <button type="button" class="ll-chat-prompt" data-prompt="How can I contact Lume Luxe?">
+                            <span class="ll-chat-prompt__text">How can I contact Lume Luxe?</span>
                             <svg class="ll-chat-prompt__arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M7 17L17 7M8 7h9v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
                         </button>
                     </div>
@@ -110,7 +110,7 @@
 
             <div class="ll-chat-composer-wrap">
                 <div id="ll-chat-reset-confirm" class="ll-chat-confirm" hidden>
-                    <p class="ll-chat-confirm__text">Start a new conversation? This clears the current messages.</p>
+                    <p class="ll-chat-confirm__text">Start a new conversation? This clears the current messages now and starts a new session. The old server session is reset when online.</p>
                     <div class="ll-chat-confirm__actions">
                         <button id="ll-chat-confirm-cancel" type="button" class="ll-chat-confirm__btn ll-chat-confirm__btn--ghost">Cancel</button>
                         <button id="ll-chat-confirm-yes" type="button" class="ll-chat-confirm__btn ll-chat-confirm__btn--primary">Start over</button>
@@ -138,7 +138,8 @@
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z"/></svg>
                         <span>Continue on WhatsApp</span>
                     </a>
-                    <p class="ll-chat-disclaimer">Answers may be inaccurate. Please verify product details on the product page before ordering.</p>
+                    <p class="ll-chat-disclaimer">AI-generated answers may be inaccurate. Please verify product details on the product page before ordering. <a class="ll-chat-privacy__link" href="https://lumeluxe.vercel.app/about#privacy-policy" target="_blank" rel="noopener noreferrer">Privacy policy</a></p>
+                    <p class="ll-chat-privacy">Browser keeps only a random session ID and old session IDs queued for reset while offline. Messages stay in this tab and briefly in server RAM (up to 6 per session, 30-minute idle expiry, 500 sessions max; a restart clears all). Start over clears this chat now and resets the old session when online; it never deletes other sessions.</p>
                 </div>
             </div>
         </section>
