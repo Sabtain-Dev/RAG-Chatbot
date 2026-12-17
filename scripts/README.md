@@ -145,7 +145,8 @@ latest cleaned files.
 
 ```powershell
 python -m pytest -q
-node --check frontend\chatbot.js
+cd frontend
+npm test
 ```
 
 When the tests pass, start the backend:
@@ -158,16 +159,21 @@ The API is available at `http://127.0.0.1:8000`.
 
 ## 7. Start the frontend
 
-In a second PowerShell terminal, serve the static frontend on port `5173`
-(the local origin in the backend CORS allowlist):
+In a second PowerShell terminal, start the React (Vite) frontend on port
+`5173` (the local origin in the backend CORS allowlist):
 
 ```powershell
 cd E:\git\RAG-Chatbot\frontend
-& ..\.venv\Scripts\python.exe -m http.server 5173 --bind 127.0.0.1
+npm install
+npm run dev
 ```
 
-Open `http://localhost:5173`. Using a different local port such as `5500` or
-`8081` is rejected by the backend CORS allowlist.
+Open `http://localhost:5173`. Vite uses `strictPort` on `5173`; using a
+different local port such as `5500` or `8081` is rejected by the backend CORS
+allowlist. The localhost page calls `http://localhost:8000` by default; set
+`VITE_CHAT_API_URL` in `frontend/.env` (see `frontend/.env.example`) only if
+the API lives elsewhere. The legacy static `python -m http.server` workflow is
+retired; see `frontend/README.md` for details.
 
 ## Legacy complete update sequence
 

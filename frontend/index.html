@@ -1,150 +1,18 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="description" content="LumeLuxe Assistant — product guidance, prices, and store help.">
-    <meta name="theme-color" content="#1c1917">
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="LumeLuxe Assistant — product guidance, prices, and store help." />
+    <meta name="theme-color" content="#1c1917" />
     <title>LumeLuxe Assistant</title>
-    <link rel="icon" type="image/jpeg" href="lumeluxe-chatbot-logo.jpeg">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:wght@500;600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="chatbot.css">
+    <link rel="icon" type="image/jpeg" href="/lumeluxe-chatbot-logo.jpeg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:wght@500;600&display=swap" rel="stylesheet" />
 </head>
 <body>
-    <!--
-      LumeLuxe AI Assistant - standalone frontend (Stage 2 UI redevelopment).
-      Backend API contract unchanged: GET /health, POST /chat/stream, POST /chat/reset.
-    -->
-    <div class="demo-page" aria-hidden="true">
-        <div class="demo-page__inner">
-            <p class="demo-page__eyebrow">LumeLuxe</p>
-            <h1 class="demo-page__title">Beauty, thoughtfully gathered.</h1>
-            <p class="demo-page__copy">This standalone page hosts the redesigned LumeLuxe Assistant for review. Use the launcher in the corner to open the assistant.</p>
-        </div>
-    </div>
-
-    <div id="ll-chat-root" class="ll-chat-root">
-        <button id="ll-chat-launcher" class="ll-chat-launcher" type="button"
-            aria-label="Open chat assistant" aria-expanded="false" aria-controls="ll-chat-panel">
-            <svg class="ll-chat-launcher__icon ll-chat-launcher__icon--open" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-                <path d="M7 18.5l-2.4.8a1 1 0 01-1.28-1.28L4.1 15.6A7.5 7.5 0 117 18.5z" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-                <path d="M8 10h8M8 13.5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-            </svg>
-            <svg class="ll-chat-launcher__icon ll-chat-launcher__icon--close" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-                <path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            </svg>
-        </button>
-
-        <section id="ll-chat-panel" class="ll-chat-panel" role="dialog" aria-modal="false"
-            aria-labelledby="ll-chat-title" aria-hidden="true" inert>
-            <header class="ll-chat-header">
-                <div class="ll-chat-header__brand">
-                    <div class="ll-chat-header__avatar" aria-hidden="true">
-                        <img src="lumeluxe-chatbot-logo.jpeg" alt="" width="32" height="32">
-                    </div>
-                    <div class="ll-chat-header__text">
-                        <p id="ll-chat-title" class="ll-chat-header__title">LumeLuxe Assistant</p>
-                        <p class="ll-chat-header__status">
-                            <span id="ll-chat-status-dot" class="ll-chat-status-dot" data-status="connecting"></span>
-                            <span id="ll-chat-status-text">Connecting</span>
-                        </p>
-                    </div>
-                </div>
-                <div class="ll-chat-header__actions">
-                    <button id="ll-chat-reset" class="ll-chat-icon-btn" type="button"
-                        aria-label="Start a new conversation" title="Start a new conversation">
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-                            <path d="M20 12a8 8 0 10-2.34 5.66" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-                            <path d="M20 7v5h-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-                        </svg>
-                    </button>
-                    <button id="ll-chat-close" class="ll-chat-icon-btn ll-chat-icon-btn--close" type="button"
-                        aria-label="Close chat assistant" title="Close">
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-                            <path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-                        </svg>
-                    </button>
-                </div>
-            </header>
-
-            <div id="ll-chat-status-strip" class="ll-chat-status-strip" role="status" aria-live="polite" aria-atomic="true" hidden>
-                <span class="ll-chat-status-strip__dot" aria-hidden="true"></span>
-                <p id="ll-chat-status-strip-text" class="ll-chat-status-strip__text"></p>
-                <button id="ll-chat-retry" class="ll-chat-link-btn" type="button" hidden>Retry</button>
-            </div>
-
-            <div id="ll-chat-messages" class="ll-chat-messages" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
-                <div id="ll-chat-welcome" class="ll-chat-welcome">
-                    <div class="ll-chat-welcome__icon" aria-hidden="true">
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" focusable="false">
-                            <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z" fill="currentColor"/>
-                            <path d="M18.2 14l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8.8-1.9z" fill="currentColor" opacity=".7"/>
-                        </svg>
-                    </div>
-                    <h2 class="ll-chat-welcome__title">How can I help you today?</h2>
-                    <p class="ll-chat-welcome__body">Ask about products, prices, delivery, or what suits your skin.</p>
-                    <div class="ll-chat-prompts" role="group" aria-label="Suggested questions">
-                        <button type="button" class="ll-chat-prompt" data-prompt="What are the benefits of your skin care products?">
-                            <span class="ll-chat-prompt__text">What are the benefits of your skin care products?</span>
-                            <svg class="ll-chat-prompt__arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M7 17L17 7M8 7h9v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                        </button>
-                        <button type="button" class="ll-chat-prompt" data-prompt="What hair care products do you have?">
-                            <span class="ll-chat-prompt__text">What hair care products do you have?</span>
-                            <svg class="ll-chat-prompt__arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M7 17L17 7M8 7h9v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                        </button>
-                        <button type="button" class="ll-chat-prompt" data-prompt="How can I contact Lume Luxe?">
-                            <span class="ll-chat-prompt__text">How can I contact Lume Luxe?</span>
-                            <svg class="ll-chat-prompt__arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M7 17L17 7M8 7h9v9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                        </button>
-                    </div>
-                </div>
-                <button id="ll-chat-new" class="ll-new-messages" type="button" hidden>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M12 5v14M6 13l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                    <span>New message</span>
-                </button>
-            </div>
-
-            <p id="ll-chat-sr-status" class="ll-sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
-
-            <div class="ll-chat-composer-wrap">
-                <div id="ll-chat-reset-confirm" class="ll-chat-confirm" hidden>
-                    <p class="ll-chat-confirm__text">Start a new conversation? This clears the current messages now and starts a new session. The old server session is reset when online.</p>
-                    <div class="ll-chat-confirm__actions">
-                        <button id="ll-chat-confirm-cancel" type="button" class="ll-chat-confirm__btn ll-chat-confirm__btn--ghost">Cancel</button>
-                        <button id="ll-chat-confirm-yes" type="button" class="ll-chat-confirm__btn ll-chat-confirm__btn--primary">Start over</button>
-                    </div>
-                </div>
-                <form id="ll-chat-form" class="ll-chat-composer" novalidate>
-                    <label class="ll-sr-only" for="ll-chat-input">Message LumeLuxe Assistant</label>
-                    <div class="ll-chat-input-shell">
-                        <input id="ll-chat-input" class="ll-chat-input" type="text" name="message"
-                            placeholder="Ask about a product or your order…" maxlength="500"
-                            autocomplete="off" autocapitalize="sentences" enterkeyhint="send" />
-                        <span id="ll-chat-counter" class="ll-chat-counter" aria-live="off"></span>
-                    </div>
-                    <button id="ll-chat-send" class="ll-chat-send" type="submit" aria-label="Send message" disabled>
-                        <svg class="ll-chat-send__icon ll-chat-send__icon--send" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-                            <path d="M12 19V5M7 10l5-5 5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-                        </svg>
-                        <svg class="ll-chat-send__icon ll-chat-send__icon--stop" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-                            <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/>
-                        </svg>
-                    </button>
-                </form>
-                <div class="ll-chat-footer">
-                    <a class="ll-chat-whatsapp" href="https://wa.me/923316640555?text=Hello!%20I%20would%20like%20to%20place%20an%20order.%20Please%20guide%20me%20with%20the%20details." target="_blank" rel="noopener noreferrer" aria-label="Continue on WhatsApp">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z"/></svg>
-                        <span>Continue on WhatsApp</span>
-                    </a>
-                    <p class="ll-chat-disclaimer">AI-generated answers may be inaccurate. Please verify product details on the product page before ordering. <a class="ll-chat-privacy__link" href="https://lumeluxe.vercel.app/about#privacy-policy" target="_blank" rel="noopener noreferrer">Privacy policy</a></p>
-                    <p class="ll-chat-privacy">Browser keeps only a random session ID and old session IDs queued for reset while offline. Messages stay in this tab and briefly in server RAM (up to 6 per session, 30-minute idle expiry, 500 sessions max; a restart clears all). Start over clears this chat now and resets the old session when online; it never deletes other sessions.</p>
-                </div>
-            </div>
-        </section>
-    </div>
-
-    <script defer src="chatbot.js"></script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
 </body>
 </html>

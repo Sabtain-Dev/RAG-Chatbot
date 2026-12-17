@@ -73,6 +73,7 @@ Most storefront chatbots either hallucinate product details or require constant 
 | Layer | Technology |
 |---|---|
 | Backend framework | FastAPI |
+| Frontend | React 19 + Vite (standalone widget in `frontend/`) |
 | Vector database | ChromaDB |
 | Embeddings | `BAAI/bge-small-en-v1.5` via `fastembed` (ONNX runtime — low memory footprint) |
 | LLM | Groq API (`openai/gpt-oss-20b`) |
@@ -99,7 +100,7 @@ data/
 
 scripts/          # MongoDB ingestion, chunking/indexing, CLI chat client
 tests/            # pytest suite (API + retrieval)
-frontend/         # standalone chat widget (HTML/CSS/JS)
+frontend/         # standalone React (Vite) chat widget — see frontend/README.md
 Dockerfile        # backend container definition
 ```
 
@@ -144,11 +145,19 @@ uvicorn app.main:app --reload
 python scripts/chat.py
 ```
 
-**Chat with Frontend widget:**
-```bash
-RAG-Chatbot\frontend; py -m http.server 8080
+**Chat with Frontend widget (React + Vite):**
+```powershell
+cd E:\git\RAG-Chatbot\frontend
+npm install
+npm run dev
 ```
-Then open `http://localhost:8080` in a browser.
+Then open `http://localhost:5173`. The dev server uses port `5173` with
+`strictPort`, and that origin is the one allowed by the backend CORS
+allowlist for local development. By default a localhost page calls
+`http://localhost:8000`; to point it elsewhere, copy `frontend/.env.example`
+to `frontend/.env` and set the public `VITE_CHAT_API_URL` value (never put
+secrets in `VITE_*` variables). See [`frontend/README.md`](frontend/README.md)
+for architecture, tests and the Stage 5 integration entry points.
 
 **Docker:**
 ```bash
@@ -162,6 +171,7 @@ docker run -p 8000:8000 --env-file .env lumeluxe-chatbot
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/chat` | `POST` | Send a message, receive a grounded answer and session ID |
+| `/chat/stream` | `POST` | Send a message and stream the answer as Server-Sent Events |
 | `/chat/reset` | `POST` | Clear conversation memory for a session |
 | `/health` | `GET` | Liveness check |
 
@@ -180,6 +190,13 @@ pytest -v
 ```
 Covers API contract validation (mocked, no external dependencies) and retrieval accuracy against a curated question set.
 
+Frontend tests (React components, hooks, services, Markdown renderer and axe-core accessibility checks; transport mocked):
+```powershell
+cd frontend
+npm test
+```
+The Stage 4 real-backend, simulated-transport, responsive, accessibility and cross-browser checks live in `doc-agent/Lumeluxe-Audit/qa/stage-4/`; see `doc-agent/Lumeluxe-Audit/STAGE-4-10-FINAL-QA-AND-ACCEPTANCE-RECOMMENDATION.md`.
+
 ## ⚙️ Continuous Integration
 
 GitHub Actions runs the full test suite on every push and pull request to `main`, gated behind branch protection requiring passing checks and review approval before merge.
@@ -194,7 +211,7 @@ GitHub Actions runs the full test suite on every push and pull request to `main`
 ## 📦 Deployment
 
 - **Backend** is containerized (`Dockerfile` at the repo root) and deployed on [SnapDeploy](https://snapdeploy.dev), built directly from this repository's `main` branch.
-- **Frontend** (`frontend/`) is deployed as a static site on Vercel, pointed at the backend's public API URL.
+- **Frontend** (`frontend/`) is a static React (Vite) build — `npm run build` emits `frontend/dist/` — deployed on Vercel with `VITE_CHAT_API_URL` set to the backend's public API URL (`https://lumeluxe-chatbot-6fe84.containers.snapdeploy.app`).
 
 ## ⚠️ Known Limitations
 

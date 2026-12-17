@@ -1,0 +1,40 @@
+/* Verified LumeLuxe design tokens (matches the storefront token set). */
+:root {
+  color-scheme: light;
+
+  --color-cream: #fafaf9;
+  --color-ink: #1c1917;
+  --color-ink-soft: #44403c;
+  --color-surface: #ffffff;
+  --color-muted: #f5f1ea;
+  --color-muted-foreground: #57534e;
+  --color-line: #d6d3d1;
+  --color-gold: #a16207;
+  --color-gold-soft: #d8b979;
+  --color-whatsapp: #25d366;
+  --color-error: #b91c1c;
+  --color-error-bg: #fef2f2;
+  --color-success: #15803d;
+
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Playfair Display", Georgia, "Times New Roman", serif;
+
+  --radius-card: 16px;
+  --radius-bubble: 16px;
+  --radius-control: 12px;
+  --shadow-card: 0 10px 30px rgba(28, 25, 23, 0.08);
+  --shadow-card-hover: 0 18px 40px rgba(28, 25, 23, 0.12);
+
+  --ll-duration-fast: 160ms;
+  --ll-duration-base: 220ms;
+  --ll-duration-slow: 320ms;
+  --ll-ease-standard: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --ll-ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
+  --ll-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+
+  --chat-width: 24rem; /* 384px */
+  --chat-height: min(34rem, calc(100dvh - 11rem)); /* 544px */
+  --chat-offset-right: 24px;
+  --chat-offset-bottom: 92px; /* clears launcher row */
+  --chat-z: 60;
+}

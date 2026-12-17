@@ -16,3 +16,8 @@ __pycache__/
 data/raw/*
 !data/raw/.gitkeep
 doc-agent/
+
+# Frontend (Vite + React) dependencies and build output
+node_modules/
+frontend/dist/
+frontend/*.local

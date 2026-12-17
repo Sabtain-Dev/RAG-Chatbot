@@ -72,15 +72,22 @@ availability cannot be verified instead of quoting stale KB values.
 
 ## Frontend
 
-Local development must use the allowlisted origin `http://localhost:5173`:
+Local development must use the allowlisted origin `http://localhost:5173`.
+The React frontend is served by Vite:
 
 ```powershell
 cd E:\git\RAG-Chatbot\frontend
-..\.venv\Scripts\python.exe -m http.server 5173 --bind 127.0.0.1
+npm install
+npm run dev
 ```
 
-Deploy `frontend/` as a static site and configure it to call the public backend
-URL over HTTPS, not localhost. Current production frontend origin:
+Vite binds `localhost` on port `5173` with `strictPort`. By default a
+localhost page calls the local backend at `http://localhost:8000`; to override,
+copy `frontend/.env.example` to `frontend/.env` and set the public
+`VITE_CHAT_API_URL` value. Only public, non-secret values belong in `VITE_*`
+variables. For a production build run `npm run build` and deploy `frontend/dist/`
+as a static site; set `VITE_CHAT_API_URL` to the public backend URL over HTTPS
+(not localhost). Current production frontend origin:
 `https://lumeluxe.vercel.app`; deployed backend:
 `https://lumeluxe-chatbot-6fe84.containers.snapdeploy.app`.
 
@@ -131,7 +138,11 @@ Deploy
 ## Website Integration (Not Started — Requires Separate Approval)
 
 Native React storefront integration and retirement of the standalone frontend
-are Stage 4/5 decisions and remain out of scope until separately approved.
+remain Stage 5 decisions and are not implemented. Stage 4 exposes entry points
+only: `frontend/src/index.js` (`ChatWidget`, `resolveApiBase`,
+`useChatEngine`) and the scoped stylesheet `frontend/src/styles/chat.css`. No
+storefront, backend logic, CORS, rate-limit, retention or production
+configuration changes were made.
 
 ## Free-Tier Note
 

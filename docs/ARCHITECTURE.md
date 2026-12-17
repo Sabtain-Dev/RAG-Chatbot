@@ -2,9 +2,10 @@
 
 ## Overview
 Production-oriented RAG chatbot for LumeLuxe e-commerce customer support.
-It runs as a standalone static frontend plus a containerized FastAPI backend.
-Integration into the native React storefront and Stage 4/5 work are not part of
-this phase and require separate approval.
+It runs as a standalone React (Vite) chat frontend plus a containerized FastAPI
+backend. Stage 4 migrated and refined the standalone widget; integration into
+the native React storefront and retirement of the standalone deployment remain
+Stage 5 work and require separate approval.
 
 ## Architecture
 
@@ -12,7 +13,7 @@ this phase and require separate approval.
 User
   |
   v
-Standalone Chat Frontend (Vercel, static HTML/CSS/JS)
+Standalone Chat Frontend (Vercel, React + Vite static build)
   |
  HTTPS (exact CORS allowlist, no credentials)
   v
@@ -26,8 +27,15 @@ Vector Store       LLM            Live Product Catalog
 ```
 
 ## Components
-- Frontend: accessible standalone chat widget in `frontend/` (streaming,
-  stop/retry, offline reset queue, dynamic viewport, scroll locking).
+- Frontend: accessible standalone React 19 + Vite chat widget in `frontend/`
+  (streaming, stop/retry, offline reset queue, dynamic viewport, scroll
+  locking). It is split into components (presentation/interaction), hooks
+  (`useChatEngine` conversation state machine, media query, scroll lock),
+  services (`chatApi` SSE/fetch transport, `sessionStorage` id + pending-reset
+  queue) and utils (safe Markdown renderer), with styles scoped under
+  `.ll-chat-root`. API base configuration resolves `VITE_CHAT_API_URL` ->
+  `window.LUMELUXE_CHAT_API_URL` -> `http://localhost:8000` for localhost ->
+  the deployed backend URL; see `frontend/README.md`.
 - Backend endpoints: `POST /chat`, `POST /chat/stream` (SSE), `POST /chat/reset`,
   `GET /health`, `GET /metrics`.
 - Retrieval: `BAAI/bge-small-en-v1.5` through FastEmbed/ONNX and ChromaDB.
@@ -110,13 +118,16 @@ commit `chroma_db` runtime artifacts as part of a content update.
   queued for reset while offline, never message text.
 
 ## Deployment
-Backend is containerized (`Dockerfile`) and deployed on SnapDeploy; the static
-frontend is deployed on Vercel (`https://lumeluxe-chatbot.vercel.app`). The
-storefront is `https://lumeluxe.vercel.app`. Free-tier SnapDeploy may wake with
-HTTP 503 while starting.
+Backend is containerized (`Dockerfile`) and deployed on SnapDeploy; the
+standalone React frontend is built with `npm run build` (`frontend/dist/`) and
+deployed as a static site on Vercel (`https://lumeluxe-chatbot.vercel.app`).
+The storefront is `https://lumeluxe.vercel.app`. Free-tier SnapDeploy may wake
+with HTTP 503 while starting.
 
 ## Not Yet Implemented (separate approval)
 - Native React storefront widget integration and retirement of the standalone
-  deployment (Stage 4/5).
+  deployment (Stage 5). Stage 4 exposes documented entry points only
+  (`frontend/src/index.js`: `ChatWidget`, `resolveApiBase`, `useChatEngine`;
+  plus `styles/chat.css`) and changes no storefront files.
 - Persistent always-on hosting / paid keep-warm.
 - New analytics or CRM integrations.
