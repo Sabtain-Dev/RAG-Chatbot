@@ -168,12 +168,17 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. Vite uses `strictPort` on `5173`; using a
-different local port such as `5500` or `8081` is rejected by the backend CORS
-allowlist. The localhost page calls `http://localhost:8000` by default; set
-`VITE_CHAT_API_URL` in `frontend/.env` (see `frontend/.env.example`) only if
-the API lives elsewhere. The legacy static `python -m http.server` workflow is
-retired; see `frontend/README.md` for details.
+Open `http://localhost:5173`. Vite uses `strictPort` on `5173`. In development
+the page calls same-origin `/api/*`; Vite proxies that to
+`http://127.0.0.1:8000` with the `/api` prefix stripped, so no
+`frontend/.env` value is required locally. `VITE_CHAT_API_URL` (public only)
+remains an optional override; see `frontend/.env.example`. For a phone on the
+same Wi-Fi, keep the backend loopback-only and run `npm run dev:lan`, then
+open `http://<computer-lan-ip>:5173/` on the phone (allow Node.js on Private
+networks if Windows Firewall prompts; the LAN IP can change without edits).
+Do not add LAN origins to CORS. The legacy static `python -m http.server`
+workflow is retired; see `frontend/README.md` for details and the `/v1/models`
+development-harness noise note.
 
 ## Legacy complete update sequence
 

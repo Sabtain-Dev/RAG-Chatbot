@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveApiBase } from '../config/api.js';
+import {
+  DEV_API_PROXY_BASE,
+  PRODUCTION_API_URL,
+  resolveApiBase,
+} from '../config/api.js';
 import {
   consumeChatStream,
   openChatStream,
@@ -14,7 +18,7 @@ describe('resolveApiBase', () => {
   it('prefers VITE_CHAT_API_URL and trims trailing slashes', () => {
     expect(
       resolveApiBase({
-        env: { VITE_CHAT_API_URL: ' https://api.example.com/ ' },
+        env: { DEV: true, VITE_CHAT_API_URL: ' https://api.example.com/ ' },
         win: { location: { hostname: 'lumeluxe.vercel.app' }, LUMELUXE_CHAT_API_URL: 'https://runtime.example.com' },
       }),
     ).toBe('https://api.example.com');
@@ -29,16 +33,33 @@ describe('resolveApiBase', () => {
     ).toBe('http://runtime.test:9000');
   });
 
-  it('uses local backend on localhost / 127.0.0.1 and production URL elsewhere', () => {
-    expect(resolveApiBase({ env: {}, win: { location: { hostname: 'localhost' } } })).toBe(
-      'http://localhost:8000',
+  it('uses the same-origin /api dev proxy in development for every host, including non-local phones', () => {
+    expect(resolveApiBase({ env: { DEV: true }, win: { location: { hostname: 'localhost' } } })).toBe(
+      DEV_API_PROXY_BASE,
     );
-    expect(resolveApiBase({ env: {}, win: { location: { hostname: '127.0.0.1' } } })).toBe(
-      'http://localhost:8000',
+    expect(resolveApiBase({ env: { DEV: true }, win: { location: { hostname: '127.0.0.1' } } })).toBe(
+      DEV_API_PROXY_BASE,
     );
-    expect(resolveApiBase({ env: {}, win: { location: { hostname: 'lumeluxe-chatbot.vercel.app' } } })).toBe(
-      'https://lumeluxe-chatbot-6fe84.containers.snapdeploy.app',
+    // Documentation-only TEST-NET addresses represent a phone reaching the PC
+    // through a dynamically assigned private LAN address or hostname.
+    expect(resolveApiBase({ env: { DEV: true }, win: { location: { hostname: '192.0.2.10' } } })).toBe(
+      DEV_API_PROXY_BASE,
     );
+    expect(resolveApiBase({ env: { DEV: true }, win: { location: { hostname: '198.51.100.7' } } })).toBe(
+      DEV_API_PROXY_BASE,
+    );
+  });
+
+  it('never points a production build at localhost or a development LAN address', () => {
+    for (const hostname of ['lumeluxe.vercel.app', 'localhost', '127.0.0.1', '192.0.2.10']) {
+      const resolved = resolveApiBase({
+        env: { DEV: false, PROD: true },
+        win: { location: { hostname } },
+      });
+      expect(resolved).toBe(PRODUCTION_API_URL);
+      expect(resolved).toMatch(/^https:\/\//);
+      expect(resolved).not.toMatch(/localhost|127\.0\.0\.1|192\.168\./);
+    }
   });
 });
 

@@ -34,6 +34,10 @@ export const COPY = Object.freeze({
   stripWaking: 'The assistant is waking up. This can take up to a minute.',
   stripError: 'Something went wrong. Please try again.',
   stripOffline: 'You appear to be offline. Check your connection.',
+  stripUnreachable:
+    'The assistant is unavailable right now. Check your connection and try again.',
+  stripUnavailable:
+    'The assistant is unavailable right now. Please try again shortly.',
   stripRate: 'You are sending messages a little too quickly. Please wait a moment.',
   thinking: 'Checking the store information…',
   stopped: 'Response stopped — this answer is incomplete.',
@@ -74,6 +78,8 @@ export const STATUS_DISPLAY = Object.freeze({
   ready: COPY.ready,
   waking: COPY.waking,
   offline: COPY.offline,
+  unreachable: COPY.offline,
+  unavailable: COPY.offline,
   error: COPY.error,
   thinking: COPY.ready,
   streaming: COPY.ready,
@@ -84,6 +90,8 @@ export const BLOCKING_STATUSES = Object.freeze([
   'connecting',
   'waking',
   'offline',
+  'unreachable',
+  'unavailable',
   'rate_limited',
 ]);
 
@@ -92,6 +100,7 @@ export function isBlockingStatus(status) {
 }
 
 export function statusDotState(status) {
+  if (status === 'unreachable' || status === 'unavailable') return 'offline';
   if (
     status === 'thinking' ||
     status === 'streaming' ||

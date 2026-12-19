@@ -34,8 +34,13 @@ Vector Store       LLM            Live Product Catalog
   services (`chatApi` SSE/fetch transport, `sessionStorage` id + pending-reset
   queue) and utils (safe Markdown renderer), with styles scoped under
   `.ll-chat-root`. API base configuration resolves `VITE_CHAT_API_URL` ->
-  `window.LUMELUXE_CHAT_API_URL` -> `http://localhost:8000` for localhost ->
-  the deployed backend URL; see `frontend/README.md`.
+  `window.LUMELUXE_CHAT_API_URL` -> `/api` same-origin Vite dev proxy in
+  development -> the deployed backend URL; see `frontend/README.md`.
+  In development Vite proxies `/api/*` to `http://127.0.0.1:8000` (stripping
+  `/api`, target overridable server-side with `CHAT_API_PROXY_TARGET`). This
+  keeps the backend loopback-only and CORS unchanged, and lets a phone on the
+  same Wi-Fi use `npm run dev:lan` with `http://<computer-lan-ip>:5173/`
+  without hardcoding any LAN IP.
 - Backend endpoints: `POST /chat`, `POST /chat/stream` (SSE), `POST /chat/reset`,
   `GET /health`, `GET /metrics`.
 - Retrieval: `BAAI/bge-small-en-v1.5` through FastEmbed/ONNX and ChromaDB.

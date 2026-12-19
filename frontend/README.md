@@ -17,7 +17,7 @@ Prerequisites: Node.js + npm, Python `.venv` at the repository root, backend
 running on `http://127.0.0.1:8000`.
 
 ```powershell
-# terminal 1 — backend (repository root)
+# terminal 1 — backend (repository root, loopback only)
 cd E:\git\RAG-Chatbot
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
@@ -27,17 +27,47 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` (use `localhost`, not `127.0.0.1`: the backend
-CORS allowlist contains only `http://localhost:5173` and
-`https://lumeluxe.vercel.app`). Vite runs with `strictPort: true`; port 5173
-must be free.
+Open `http://localhost:5173`. Vite runs with `strictPort: true`; port 5173
+must be free. In development the browser calls same-origin `/api/*`; Vite
+proxies `/api` to `http://127.0.0.1:8000` (stripping `/api`), so no
+`frontend/.env` values are required locally. The backend remains loopback-only
+and the exact backend CORS allowlist (`http://localhost:5173` and
+`https://lumeluxe.vercel.app`) is unchanged.
+
+### Phone on the same Wi-Fi (development only)
+
+Keep the backend bound to `127.0.0.1`. Start Vite with the LAN-binding script:
+
+```powershell
+cd E:\git\RAG-Chatbot\frontend
+npm run dev:lan
+```
+
+Open `http://<computer-lan-ip>:5173/` on the phone (the LAN IPv4 is chosen by
+the router and can change; nothing in source needs editing). The phone calls
+same-origin `/api/*` on the Vite host, which proxies to the loopback backend.
+Allow Node.js on **Private** networks if Windows Firewall prompts for the first
+time; no router or firewall rule is changed automatically. To remove LAN
+exposure, stop `dev:lan` and return to `npm run dev` (localhost only).
+
+- Emulated mobile/LAN browser verification is automated; **physical phone
+  validation is BLOCKED on this host** (no device attached) and must be checked
+  by the owner on the actual phone.
+- Direct browser access to `http://<computer-lan-ip>:8000` is not used and not
+  recommended: it would expose the backend on the LAN and browser cross-origin
+  calls from a LAN page origin would still be rejected by the unchanged CORS
+  allowlist. The Vite proxy is the supported path. If direct LAN backend access
+  is ever needed for non-browser diagnostics, the owner can deliberately bind
+  uvicorn to `0.0.0.0` and allow TCP 8000 on Private networks in Windows
+  Firewall; this is an explicit temporary action, not part of normal setup.
 
 | Script | Purpose |
 | --- | --- |
-| `npm run dev` | Vite dev server on `http://localhost:5173` |
-| `npm run build` | Production build to `dist/` |
-| `npm run preview` | Serve the production build on `http://localhost:5173` |
-| `npm test` | Vitest + jsdom + React Testing Library + axe-core (mocked transport) |
+| `npm run dev` | Vite dev server on `http://localhost:5173` (proxies `/api` to loopback backend) |
+| `npm run dev:lan` | Vite dev server on `0.0.0.0:5173` for phones on the same Wi-Fi (same `/api` proxy) |
+| `npm run build` | Production build to `dist/` (defaults to deployed HTTPS backend) |
+| `npm run preview` | Serve the production build on `http://localhost:5173` (preview proxy configured; a production build still defaults to the deployed backend unless built with an explicit override) |
+| `npm test` | Vitest + jsdom + React Testing Library + axe-core (mocked transport; 61 tests / 6 files) |
 | `npm run test:watch` | Vitest watch mode |
 | `npm run test:integration` | Vitest run of `tests/integration` (when present) |
 
@@ -45,24 +75,37 @@ must be free.
 
 `src/config/api.js` resolves the API base in this order:
 
-1. `VITE_CHAT_API_URL` — build-time env var (copy `.env.example` to `.env`).
+1. `VITE_CHAT_API_URL` — optional public build-time env override.
 2. `window.LUMELUXE_CHAT_API_URL` — optional runtime override for embedding
    or QA harnesses.
-3. `http://localhost:8000` when the page host is `localhost` / `127.0.0.1`.
-4. `https://lumeluxe-chatbot-6fe84.containers.snapdeploy.app` otherwise.
+3. Development (`import.meta.env.DEV`): same-origin `/api` — served by the Vite
+   proxy for both `localhost` and LAN/phone hosts, so no LAN IP is hardcoded.
+4. Production build: `https://lumeluxe-chatbot-6fe84.containers.snapdeploy.app`
+   (never localhost or a LAN address).
+
+The proxy target can be changed without browser-visible config by setting the
+Node-side shell variable `CHAT_API_PROXY_TARGET` (default
+`http://127.0.0.1:8000`); it is never exposed to the browser.
 
 Configuration is public only (`VITE_*` values are exposed to the browser).
 Never put API keys or database credentials in any `VITE_*` variable. No
 backend URLs, CORS settings, rate limits, retention rules or production
 environment variables were changed for this frontend.
 
+- **`/v1/models` 404 log note (development only):** periodic `GET /v1/models`
+  lines in the local backend log come from the local OpenCode CLI harness
+  (`opencode/latest/2.5.1/cli`) probing `127.0.0.1:8000/health` then
+  `/v1/models` every 30 s — not from this widget or backend. Do not add a fake
+  route or suppress 404s; see `STAGE-4-11-REMEDIATION-REPORT.md` and
+  `qa/stage-4-remediation/logs/v1-models-requester-headers.log`.
+
 ## Project structure
 
 ```text
 frontend/
 ├── index.html                  # Vite HTML entry (viewport-fit=cover)
-├── vite.config.js              # React plugin + Vitest jsdom config, port 5173
-├── .env.example                # Public API base example (VITE_CHAT_API_URL)
+├── vite.config.js              # React plugin + Vitest jsdom config, port 5173, /api dev/preview proxy
+├── .env.example                # Optional public override; locally not required
 ├── public/                     # Static logo asset served at /lumeluxe-chatbot-logo.jpeg
 └── src/
     ├── main.jsx                # Browser entry: mounts App with styles
@@ -112,12 +155,17 @@ frontend/
 ### QA hook
 
 In dev/test builds `window.__LumeLuxeChat` exposes a read-only state snapshot
-and `state` for the Stage 4 QA scripts (`doc-agent/Lumeluxe-Audit/qa/stage-4/`).
-It is not required by the UI.
+and `state` for the QA scripts
+(`doc-agent/Lumeluxe-Audit/qa/stage-4-remediation/scripts/`). It is not
+required by the UI.
 
 ## Behaviour preserved from the legacy widget
 
-- `GET /health` on load/open, retries with backoff, 503 "waking up" state.
+- `GET /health` on load/open, with distinct states: `503` → Waking up with
+  bounded backoff; `502`/`504` gateway/proxy failure (for example Vite proxy
+  when the local backend is down) or network/timeout → unavailable (`Offline`
+  header, retryable strip, never Online); other 4xx/5xx → unavailable with
+  manual Retry and no retry loop; browser offline → Offline; `200` → Online.
 - `POST /chat/stream` SSE streaming with typed indicator, Stop preserving the
   partial answer and marking it incomplete, Retry sending a fresh request
   without duplicating the user message, empty-stream prevention, duplicate
@@ -143,8 +191,13 @@ It is not required by the UI.
 - Breakpoints: desktop docked panel (384×544) on wide screens; full-screen
   modal sheet at `(max-width: 639px), (max-height: 520px) and (pointer: coarse)`
   with background scroll lock and visual-viewport sizing for mobile keyboards.
-- Stage 4 verification: `doc-agent/Lumeluxe-Audit/qa/stage-4/` and reports
-  `STAGE-4-01` … `STAGE-4-10` in `doc-agent/Lumeluxe-Audit/`.
+- Stage 4 verification: baseline evidence in
+  `doc-agent/Lumeluxe-Audit/qa/stage-4/`, remediation evidence in
+  `doc-agent/Lumeluxe-Audit/qa/stage-4-remediation/`, reports
+  `STAGE-4-01` … `STAGE-4-11` in `doc-agent/Lumeluxe-Audit/`.
+- `npm run dev:lan` browser validation is Chromium mobile emulation over the
+  computer's LAN IP, not a physical device; physical phone checks remain
+  BLOCKED until the owner tests on a real phone.
 
 ## Stage 5 readiness (not implemented)
 

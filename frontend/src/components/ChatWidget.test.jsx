@@ -475,6 +475,118 @@ describe('ChatWidget streaming, stop, retry, and errors', () => {
     expect(container.querySelector('.ll-notice__btn')).toBeInTheDocument();
   });
 
+  it('reports an unreachable assistant (not waking) when /health fails at the network layer, then recovers via Retry', async () => {
+    const user = userEvent.setup();
+    let healthOk = false;
+    const { api } = renderWidget({
+      healthResponder: () => {
+        if (!healthOk) throw new TypeError('Failed to fetch');
+        return { ok: true, status: 200 };
+      },
+    });
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat?.state.status).toBe('unreachable');
+    });
+    await openWidget(user);
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat?.state.status).toBe('unreachable');
+    });
+    const strip = document.getElementById('ll-chat-status-strip');
+    expect(strip).not.toHaveAttribute('hidden');
+    expect(document.getElementById('ll-chat-status-strip-text')).toHaveTextContent(
+      'The assistant is unavailable right now. Check your connection and try again.',
+    );
+    expect(document.getElementById('ll-chat-status-text')).toHaveTextContent('Offline');
+    expect(getInput()).toBeDisabled();
+    expect(within(strip).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+    const callsBefore = api.calls.health.length;
+    healthOk = true;
+    await user.click(within(strip).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat.state.status).toBe('ready');
+    });
+    expect(api.calls.health.length).toBeGreaterThan(callsBefore);
+    expect(strip).toHaveAttribute('hidden');
+    expect(getInput()).not.toBeDisabled();
+  });
+
+  it('treats a 502/504 gateway failure from /health as unreachable (not waking), then recovers via Retry', async () => {
+    const user = userEvent.setup();
+    let healthStatus = 502;
+    const { api } = renderWidget({
+      healthResponder: () => ({
+        ok: healthStatus === 200,
+        status: healthStatus,
+      }),
+    });
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat?.state.status).toBe('unreachable');
+    });
+    await openWidget(user);
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat?.state.status).toBe('unreachable');
+    });
+    expect(document.getElementById('ll-chat-status-text')).toHaveTextContent('Offline');
+    const strip = document.getElementById('ll-chat-status-strip');
+    expect(document.getElementById('ll-chat-status-strip-text')).toHaveTextContent(
+      'The assistant is unavailable right now. Check your connection and try again.',
+    );
+    expect(getInput()).toBeDisabled();
+
+    healthStatus = 504;
+    const callsBefore = api.calls.health.length;
+    await user.click(within(strip).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(api.calls.health.length).toBeGreaterThan(callsBefore);
+      expect(window.__LumeLuxeChat?.state.status).toBe('unreachable');
+    });
+    expect(window.__LumeLuxeChat.state.status).not.toBe('waking');
+
+    healthStatus = 200;
+    await user.click(within(strip).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat.state.status).toBe('ready');
+    });
+    expect(strip).toHaveAttribute('hidden');
+    expect(getInput()).not.toBeDisabled();
+  });
+
+  it('treats a plain 500 from /health as unavailable (not waking and not Online) without automatic retries', async () => {
+    renderWidget({
+      healthResponder: () => ({ ok: false, status: 500 }),
+      streamResponder: () => ({ ok: false, status: 500, body: null }),
+    });
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat?.state.status).toBe('unavailable');
+    });
+    expect(document.getElementById('ll-chat-status-text')).toHaveTextContent('Offline');
+    expect(document.getElementById('ll-chat-status-strip-text')).toHaveTextContent(
+      'The assistant is unavailable right now. Please try again shortly.',
+    );
+    expect(document.getElementById('ll-chat-panel').textContent).not.toContain('Waking up');
+    expect(getInput()).toBeDisabled();
+  });
+
+  it('treats a 404 from /health as unavailable (not waking), never Online, with no automatic retry loop', async () => {
+    const { api } = renderWidget({
+      healthResponder: () => ({ ok: false, status: 404 }),
+      streamResponder: () => ({ ok: false, status: 404, body: null }),
+    });
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat?.state.status).toBe('unavailable');
+    });
+    expect(document.getElementById('ll-chat-status-text')).toHaveTextContent('Offline');
+    expect(document.getElementById('ll-chat-status-strip-text')).toHaveTextContent(
+      'The assistant is unavailable right now. Please try again shortly.',
+    );
+    expect(document.getElementById('ll-chat-panel').textContent).not.toContain('Waking up');
+    expect(getInput()).toBeDisabled();
+    const calls = api.calls.health.length;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(api.calls.health.length).toBe(calls);
+  });
+
   it('handles a network failure with a friendly notice and successful notice Retry', async () => {
     const user = userEvent.setup();
     const { container, api } = renderWidget({
@@ -511,6 +623,44 @@ describe('ChatWidget streaming, stop, retry, and errors', () => {
     expect(api.calls.stream[1].body.message).toBe('Hello');
     expect(container.querySelectorAll('.ll-msg--user')).toHaveLength(1);
     expect(container.querySelector('.ll-notice')).toBeNull();
+    expect(window.__LumeLuxeChat.state.status).toBe('ready');
+  });
+
+  it('handles a 422 validation response with the friendly notice and successful Retry', async () => {
+    const user = userEvent.setup();
+    const { container, api } = renderWidget({
+      streamResponder: (call, index) => {
+        if (index === 0) return { ok: false, status: 422, body: null };
+        return makeStreamResponse(
+          [
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: false }),
+            sseEvent({ type: 'token', content: 'Recovered after validation' }),
+            sseEvent({ type: 'done' }),
+          ],
+          { signal: call.options.signal },
+        );
+      },
+    });
+    await waitReady();
+    await openWidget(user);
+    await user.type(getInput(), 'Validation case{Enter}');
+
+    await waitFor(() => {
+      expect(container.querySelector('.ll-notice')).not.toBeNull();
+    });
+    expect(container.querySelector('.ll-notice')).toHaveTextContent(
+      'Something went wrong. Please try again.',
+    );
+    expect(window.__LumeLuxeChat.state.status).toBe('error');
+    expect(container.textContent).not.toContain('pydantic');
+    expect(container.textContent).not.toContain('Invalid request');
+
+    await user.click(container.querySelector('.ll-notice__btn'));
+    await waitFor(() =>
+      expect(container.textContent).toContain('Recovered after validation'),
+    );
+    expect(api.calls.stream).toHaveLength(2);
+    expect(container.querySelectorAll('.ll-msg--user')).toHaveLength(1);
     expect(window.__LumeLuxeChat.state.status).toBe('ready');
   });
 

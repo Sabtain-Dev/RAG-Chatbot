@@ -200,8 +200,29 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
         return true;
       }
       healthAttemptsRef.current += 1;
-      applyStatus('waking');
-      scheduleHealthRetry();
+      if (res.status === 503) {
+        // 503 means the backend host answered while the service is still
+        // waking (for example a sleeping free-tier deployment): keep the
+        // existing waking/backoff behaviour.
+        applyStatus('waking');
+        scheduleHealthRetry();
+        return false;
+      }
+      if (res.status === 502 || res.status === 504) {
+        // Gateway could not reach the backend (for example the local Vite
+        // proxy when the FastAPI process is down, or an upstream timeout).
+        // Retry with backoff, but report unavailable rather than waking.
+        applyStatus('unreachable');
+        scheduleHealthRetry();
+        return false;
+      }
+      // Any other non-OK response means the endpoint/route or server is not
+      // healthy (4xx route/config error or a plain 5xx application error).
+      // Do not hammer it with auto retries; show the friendly unavailable
+      // strip with a manual Retry.
+      clearHealthTimer();
+      healthAttemptsRef.current = LIMITS.healthRetryDelaysMs.length + 1;
+      applyStatus('unavailable');
       return false;
     } catch {
       if (!mountedRef.current || seq !== healthSeqRef.current) return false;
@@ -214,7 +235,10 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
         applyStatus('offline');
         return false;
       }
-      applyStatus('waking');
+      // Browser online but /health unreachable (backend down, wrong origin or
+      // CORS, DNS, or timeout): report a distinct unavailable state, never
+      // "waking" or "online".
+      applyStatus('unreachable');
       scheduleHealthRetry();
       return false;
     }
@@ -249,7 +273,9 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
     if (
       current === 'connecting' ||
       current === 'waking' ||
-      current === 'offline'
+      current === 'offline' ||
+      current === 'unreachable' ||
+      current === 'unavailable'
     ) {
       startHealthCheck();
     }
@@ -258,7 +284,10 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
   function handleVisibilityVisible(isPanelOpen) {
     if (
       isPanelOpen &&
-      (statusRef.current === 'waking' || statusRef.current === 'offline')
+      (statusRef.current === 'waking' ||
+        statusRef.current === 'offline' ||
+        statusRef.current === 'unreachable' ||
+        statusRef.current === 'unavailable')
     ) {
       startHealthCheck();
     }
@@ -913,6 +942,14 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
     stripShowRetry = true;
   } else if (status === 'offline') {
     stripText = COPY.stripOffline;
+    stripIsError = true;
+  } else if (status === 'unreachable') {
+    stripText = COPY.stripUnreachable;
+    stripShowRetry = true;
+    stripIsError = true;
+  } else if (status === 'unavailable') {
+    stripText = COPY.stripUnavailable;
+    stripShowRetry = true;
     stripIsError = true;
   } else if (status === 'error') {
     stripText = COPY.stripError;
