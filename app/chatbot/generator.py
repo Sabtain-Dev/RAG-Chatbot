@@ -4,9 +4,21 @@ from collections import deque
 from typing import Generator, List, Optional, Dict
 from groq import Groq
 from app.chatbot.prompts import SYSTEM_PROMPT
-from app.core.config import GROQ_API_KEY, GROQ_MODEL
+from app.core.config import GROQ_API_KEY, GROQ_MODEL, GROQ_MAX_TOKENS
 
 client = Groq(api_key=GROQ_API_KEY)
+
+
+class GenerationError(Exception):
+    """The model returned no usable completion."""
+
+
+class IncompleteGenerationError(GenerationError):
+    """The model stopped before producing a complete answer."""
+
+    def __init__(self, message: str = "incomplete response", partial: str = ""):
+        super().__init__(message)
+        self.partial = partial or ""
 
 
 class GroqRateLimiter:
@@ -64,14 +76,32 @@ def generate(question: str, context: str, history: Optional[List[Dict]] = None) 
         model=GROQ_MODEL,
         messages=messages,
         temperature=0.0,
-        max_tokens=350,
+        max_tokens=GROQ_MAX_TOKENS,
     )
-
-    return response.choices[0].message.content
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        raise GenerationError("model returned no choices")
+    choice = choices[0]
+    content = getattr(getattr(choice, "message", None), "content", None)
+    finish_reason = getattr(choice, "finish_reason", None)
+    if finish_reason != "stop":
+        raise IncompleteGenerationError(
+            f"model stopped with finish_reason={finish_reason}",
+            partial=str(content or ""),
+        )
+    if not content or not str(content).strip():
+        raise GenerationError("model returned an empty answer")
+    return str(content)
 
 
 def generate_stream(question: str, context: str, history: Optional[List[Dict]] = None) -> Generator[str, None, None]:
-    """Streaming generator yielding tokens in real-time."""
+    """Streaming generator yielding tokens in real-time.
+
+    Empty/usage chunks are ignored. A stream is only treated as complete when
+    the provider explicitly reports ``finish_reason == "stop"``; a truncated
+    or abruptly-ended stream raises IncompleteGenerationError after yielding
+    the valid partial tokens so callers never mark it complete.
+    """
     messages = _build_messages(question, context, history)
 
     _rate_limiter.wait_for_slot()
@@ -79,11 +109,24 @@ def generate_stream(question: str, context: str, history: Optional[List[Dict]] =
         model=GROQ_MODEL,
         messages=messages,
         temperature=0.0,
-        max_tokens=350,
+        max_tokens=GROQ_MAX_TOKENS,
         stream=True,
     )
 
+    finish_reason = None
     for chunk in stream:
-        delta = chunk.choices[0].delta.content
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+        choice = choices[0]
+        reason = getattr(choice, "finish_reason", None)
+        if reason:
+            finish_reason = reason
+        delta = getattr(getattr(choice, "delta", None), "content", None)
         if delta:
             yield delta
+
+    if finish_reason is None:
+        raise IncompleteGenerationError("stream ended without a finish_reason")
+    if finish_reason != "stop":
+        raise IncompleteGenerationError(f"stream stopped with finish_reason={finish_reason}")

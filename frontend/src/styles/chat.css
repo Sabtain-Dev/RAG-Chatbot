@@ -721,6 +721,12 @@ body.ll-scroll-locked {
   color: var(--color-muted-foreground);
 }
 
+.ll-notice a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .ll-notice__actions {
   margin-top: 8px;
   display: flex;

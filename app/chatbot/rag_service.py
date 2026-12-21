@@ -5,8 +5,17 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
-from app.chatbot.generator import generate, generate_stream
+from app.chatbot.generator import (
+    IncompleteGenerationError,
+    generate,
+    generate_stream,
+)
 from app.chatbot.memory import memory
+from app.chatbot.output_safety import (
+    StreamRedactor,
+    ensure_contact_whatsapp,
+    redact_internal_ids,
+)
 from app.chatbot.product_catalog import (
     CatalogSnapshot,
     LiveProduct,
@@ -153,18 +162,27 @@ def _build_context(documents: list[dict], live_block: str = "") -> str:
 
     for i, item in enumerate(documents):
         meta = item.get("metadata") or {}
-        text = _sanitize_kb_document(item.get("document", ""))
+        text = redact_internal_ids(_sanitize_kb_document(item.get("document", "")))
         if not text:
             continue
         if len(text) > MAX_DOC_CHARS:
             text = text[: MAX_DOC_CHARS - 1].rstrip() + "…"
         if meta.get("source") == "product":
+            product_name = redact_internal_ids(str(meta.get("product_name", "Unknown")))
+            category = redact_internal_ids(str(meta.get("category", "General")))
+            if not product_name or product_name == "Unknown":
+                product_name = "Product"
+            if not category:
+                category = "General"
             header = (
-                f"[Chunk {i+1} | Product: {meta.get('product_name', 'Unknown')} | "
-                f"Category: {meta.get('category', 'General')}]"
+                f"[Chunk {i+1} | Product: {product_name} | "
+                f"Category: {category}]"
             )
         else:
-            header = f"[Chunk {i+1} | Page: {meta.get('page', 'Website')}]"
+            page_name = redact_internal_ids(str(meta.get("page", "Website")))
+            if not page_name or "product_" in str(meta.get("page", "")).lower():
+                page_name = "Product details"
+            header = f"[Chunk {i+1} | Page: {page_name}]"
         block = f"{header}\n{text}"
         if used + len(block) + 2 > MAX_CONTEXT_CHARS:
             break
@@ -439,6 +457,16 @@ class RAGService:
                 "no relevant information",
                 "not present in the provided",
                 "not in the provided context",
+                "unable to find",
+                "couldn't locate",
+                "could not locate",
+                "not available in the provided",
+                "not available in the context",
+                "don't know",
+                "do not know",
+                "can't verify",
+                "cannot verify",
+                "not enough information",
             )
         )
 
@@ -782,15 +810,25 @@ class RAGService:
             answer="",
         )
 
+    @staticmethod
+    def _finalize_answer(answer: str, sources_found: bool) -> Tuple[str, bool]:
+        """Redact internals, guarantee the WhatsApp link on contact answers,
+        and only keep sources_found when relevant evidence actually supports a
+        non-refusal answer."""
+        text = ensure_contact_whatsapp(redact_internal_ids(answer))
+        found = bool(text and sources_found and not RAGService._answer_is_unavailable(text))
+        return text, found
+
     # ---------- Public API ----------
     def ask(self, request: ChatRequest) -> ChatResponse:
         prepared = self._prepare(request)
         if prepared.kind == "answer":
+            answer, found = self._finalize_answer(prepared.answer, prepared.sources_found)
             memory.add_message(prepared.session_id, "user", request.message)
-            memory.add_message(prepared.session_id, "assistant", prepared.answer)
+            memory.add_message(prepared.session_id, "assistant", answer)
             return ChatResponse(
-                answer=prepared.answer,
-                sources_found=prepared.sources_found,
+                answer=answer,
+                sources_found=found,
                 session_id=prepared.session_id,
             )
 
@@ -800,21 +838,44 @@ class RAGService:
                 context=prepared.context,
                 history=prepared.history,
             )
+        except IncompleteGenerationError as exc:
+            metrics.inc("llm_failures")
+            partial = redact_internal_ids(getattr(exc, "partial", "") or "")
+            if partial:
+                partial = ensure_contact_whatsapp(partial)
+                answer = (
+                    partial.rstrip()
+                    + "\n\n[Response interrupted — this answer may be incomplete. Please try again.]"
+                )
+            else:
+                answer = ensure_contact_whatsapp(
+                    redact_internal_ids(self._friendly_error_answer())
+                )
+            return ChatResponse(
+                answer=answer,
+                sources_found=False,
+                session_id=prepared.session_id,
+            )
         except Exception:
             metrics.inc("llm_failures")
+            answer = ensure_contact_whatsapp(
+                redact_internal_ids(self._friendly_error_answer())
+            )
             return ChatResponse(
-                answer=self._friendly_error_answer(),
+                answer=answer,
                 sources_found=False,
                 session_id=prepared.session_id,
             )
 
-        answer = str(answer or "").strip()
+        answer = redact_internal_ids(str(answer or "").strip())
         found = prepared.sources_found
         if not answer:
             answer = self._fallback_answer()
             found = False
         elif self._answer_is_unavailable(answer):
             found = False
+        answer = ensure_contact_whatsapp(answer)
+        found = bool(found and not self._answer_is_unavailable(answer))
         memory.add_message(prepared.session_id, "user", request.message)
         memory.add_message(prepared.session_id, "assistant", answer)
         return ChatResponse(answer=answer, sources_found=found, session_id=prepared.session_id)
@@ -825,13 +886,41 @@ class RAGService:
         session_id = prepared.session_id
 
         if prepared.kind == "answer":
+            answer, found = self._finalize_answer(prepared.answer, prepared.sources_found)
             yield from self._stream_complete(
-                session_id, request.message, prepared.answer, prepared.sources_found
+                session_id, request.message, answer, found
             )
             return
 
         answer_parts: List[str] = []
+        redactor = StreamRedactor()
         sent_meta = False
+
+        def _token_events(piece: str):
+            nonlocal sent_meta
+            if not piece:
+                return []
+            events = []
+            if not sent_meta:
+                # Never advertise sourced=True before the final answer is known.
+                events.append({"type": "meta", "session_id": session_id, "sources_found": False})
+                sent_meta = True
+            answer_parts.append(piece)
+            events.append({"type": "token", "content": piece})
+            return events
+
+        def _contact_suffix_events():
+            """If an interrupted partial answer already provided contact details,
+            still emit the approved clickable WhatsApp link before the error."""
+            partial = "".join(answer_parts)
+            if not partial:
+                return []
+            stripped = partial.rstrip()
+            finalized = ensure_contact_whatsapp(stripped)
+            if finalized == stripped:
+                return []
+            return _token_events(finalized[len(stripped):])
+
         try:
             for token in generate_stream(
                 question=prepared.question,
@@ -843,43 +932,76 @@ class RAGService:
                 token = str(token)
                 if not token:
                     continue
+                for event in _token_events(redactor.feed(token)):
+                    yield event
+            for event in _token_events(redactor.flush()):
+                yield event
+
+            answer = "".join(answer_parts)
+            if not answer.strip():
+                fallback, _ = self._finalize_answer(self._fallback_answer(), False)
+                for event in _token_events(fallback):
+                    yield event
                 if not sent_meta:
-                    yield {"type": "meta", "session_id": session_id, "sources_found": True}
-                    sent_meta = True
-                answer_parts.append(token)
-                yield {"type": "token", "content": token}
-
-            if not answer_parts:
-                # Empty model stream: never silently return nothing (B3/C1).
-                fallback = self._fallback_answer()
+                    yield {"type": "meta", "session_id": session_id, "sources_found": False}
                 memory.add_message(session_id, "user", request.message)
                 memory.add_message(session_id, "assistant", fallback)
-                yield {"type": "meta", "session_id": session_id, "sources_found": False}
-                yield {"type": "token", "content": fallback}
                 yield {"type": "done"}
                 return
 
-            answer = "".join(answer_parts).strip()
-            if not answer:
-                fallback = self._fallback_answer()
-                memory.add_message(session_id, "user", request.message)
-                memory.add_message(session_id, "assistant", fallback)
-                yield {"type": "meta", "session_id": session_id, "sources_found": False}
-                yield {"type": "token", "content": fallback}
-                yield {"type": "done"}
-                return
+            streamed = answer.rstrip()
+            finalized = ensure_contact_whatsapp(streamed)
+            if finalized != streamed:
+                suffix = finalized[len(streamed):]
+                for event in _token_events(suffix):
+                    yield event
+                answer = finalized
+            else:
+                answer = streamed
 
-            found = not self._answer_is_unavailable(answer)
+            answer = answer.strip()
+            found = bool(prepared.sources_found and not self._answer_is_unavailable(answer))
+            if found:
+                yield {"type": "meta", "session_id": session_id, "sources_found": True}
             memory.add_message(session_id, "user", request.message)
             memory.add_message(session_id, "assistant", answer)
-            if not found:
-                yield {"type": "meta", "session_id": session_id, "sources_found": False}
             yield {"type": "done"}
-        except Exception:
+        except IncompleteGenerationError:
             metrics.inc("llm_failures")
+            # Release any text held back only to guard against a split ID so an
+            # interrupted stream never loses already-generated valid text.
+            for event in _token_events(redactor.flush()):
+                yield event
             if not sent_meta:
                 yield {"type": "meta", "session_id": session_id, "sources_found": False}
-            yield {"type": "error", "content": self._friendly_error_answer()}
+            for event in _contact_suffix_events():
+                yield event
+            if answer_parts:
+                yield {
+                    "type": "error",
+                    "content": "The response was interrupted and may be incomplete. Please try again.",
+                }
+            else:
+                yield {
+                    "type": "error",
+                    "content": ensure_contact_whatsapp(
+                        redact_internal_ids(self._friendly_error_answer())
+                    ),
+                }
+        except Exception:
+            metrics.inc("llm_failures")
+            for event in _token_events(redactor.flush()):
+                yield event
+            if not sent_meta:
+                yield {"type": "meta", "session_id": session_id, "sources_found": False}
+            for event in _contact_suffix_events():
+                yield event
+            yield {
+                "type": "error",
+                "content": ensure_contact_whatsapp(
+                    redact_internal_ids(self._friendly_error_answer())
+                ),
+            }
 
     def _stream_complete(self, session_id: str, question: str, answer: str, sources_found: bool):
         memory.add_message(session_id, "user", question)

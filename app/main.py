@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 
 from app.api.routes import router
-from app.core.config import ALLOWED_ORIGINS
+from app.core.config import ALLOWED_ORIGINS, WHATSAPP_CHAT_URL
 from app.core.metrics import metrics
 from app.core.rate_limit import limiter
 
@@ -16,7 +16,8 @@ logger = logging.getLogger("lumeluxe")
 
 FRIENDLY_SERVER_ERROR = (
     "Something went wrong while processing your request. "
-    "Please try again, or contact the LumeLuxe team for help."
+    "Please try again, or contact the LumeLuxe team for help.\n"
+    f"\U0001f4ac WhatsApp: {WHATSAPP_CHAT_URL}"
 )
 
 

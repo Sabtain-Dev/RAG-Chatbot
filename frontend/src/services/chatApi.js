@@ -166,6 +166,23 @@ export async function consumeChatStream(reader, { onEvent, onChunk } = {}) {
     }
   };
 
+  const flushRemaining = async () => {
+    if (stopped || !buffer.trim()) return;
+    const rawEvent = buffer;
+    buffer = '';
+    const payload = parseSseEvent(rawEvent);
+    if (!payload) return;
+    const result = onEvent ? await onEvent(payload) : false;
+    if (result === true) {
+      stopped = true;
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore cancel failures
+      }
+    }
+  };
+
   while (!stopped) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -176,6 +193,8 @@ export async function consumeChatStream(reader, { onEvent, onChunk } = {}) {
   }
 
   if (!stopped) {
-    decoder.decode();
+    buffer += decoder.decode();
+    await processBuffer();
+    await flushRemaining();
   }
 }

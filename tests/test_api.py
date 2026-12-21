@@ -4,6 +4,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+from app.chatbot.product_catalog import CatalogSnapshot, ProductMatcher
 from app.core.rate_limit import limiter
 from app.main import FRIENDLY_SERVER_ERROR, app
 
@@ -31,25 +32,31 @@ def test_root():
 # Mocks both retrieval and generation so this test is deterministic and
 # safe in CI — it validates the API contract (schema, status codes,
 # session_id round-trip), not RAG quality.
+@patch("app.chatbot.rag_service.build_matcher", return_value=ProductMatcher([]))
+@patch(
+    "app.chatbot.rag_service.get_live_catalog",
+    return_value=CatalogSnapshot(available=True, products=(), checked_at=0.0),
+)
 @patch("app.chatbot.rag_service.generate")
 @patch("app.chatbot.rag_service.retrieve")
-def test_chat_returns_valid_schema(mock_retrieve, mock_generate):
+def test_chat_returns_valid_schema(
+    mock_retrieve, mock_generate, mock_catalog, mock_matcher
+):
     mock_retrieve.return_value = [
         {
-            "document": "PRODUCT: Vitamin C Herbal Soap\nPrice: Rs.600.00",
+            "document": "LumeLuxe delivers across Pakistan within 3-5 working days.",
             "distance": 0.2,
             "metadata": {
-                "source": "product",
-                "product_name": "Vitamin C Herbal Soap",
-                "category": "Herbal Soap",
+                "source": "page",
+                "page": "homepage",
             },
         }
     ]
-    mock_generate.return_value = "Vitamin C Herbal Soap is Rs.600.00 and currently in stock."
+    mock_generate.return_value = "LumeLuxe delivers across Pakistan within 3-5 working days."
 
     response = client.post(
         "/chat",
-        json={"session_id": "test-session", "message": "What is the price of Vitamin C Herbal Soap?"},
+        json={"session_id": "test-session", "message": "Tell me about LumeLuxe delivery"},
     )
 
     assert response.status_code == 200
@@ -58,6 +65,8 @@ def test_chat_returns_valid_schema(mock_retrieve, mock_generate):
     assert data["session_id"] == "test-session"
     assert data["sources_found"] is True
     assert response.headers.get("cache-control") == "no-store"
+    mock_catalog.assert_called_once()
+    mock_matcher.assert_called_once()
 
 
 def test_chat_fallback_when_no_results():

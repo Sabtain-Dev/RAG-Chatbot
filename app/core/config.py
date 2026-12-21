@@ -6,12 +6,21 @@ load_dotenv()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
-CONTACT_INFO = """Need more help?
+WHATSAPP_CHAT_URL = (
+    "https://wa.me/923316640555?text=Hello!%20I%20would%20like%20to%20place%20an%20order."
+    "%20Please%20guide%20me%20with%20the%20details."
+)
+
+CONTACT_INFO = f"""Need more help?
 🌐 Website: https://lumeluxe.pk
-📞 Phone: +92 331 6640555"""
+📞 Phone: +92 331 6640555
+💬 WhatsApp: {WHATSAPP_CHAT_URL}"""
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+# A complete, concise answer needs headroom; 350 tokens truncated longer
+# product/policy answers. Keep the cap moderate to avoid rambling output.
+GROQ_MAX_TOKENS = max(200, int(os.environ.get("GROQ_MAX_TOKENS", "700")))
 
 # Live product catalogue (MongoDB) — read-only, bounded timeouts.
 MONGO_URI = os.environ.get("MONGO_URI", "")

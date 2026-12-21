@@ -21,16 +21,19 @@ no price/stock lines; runtime enriches responses with live MongoDB data.
 from __future__ import annotations
 
 import argparse
+import copy
+import gc
 import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -303,11 +306,11 @@ def chunk_page_document(source_name: str, text: str) -> List[Tuple[str, dict]]:
     return result
 
 
-def build_chunks_from_dir(cleaned_dir: Path) -> List[Tuple[str, List[float], dict, str]]:
-    """Return (id, embedding, metadata, document) tuples for a cleaned dir."""
-    from app.rag.embeddings import create_embeddings
-
-    staged_items: List[Tuple[str, str, dict]] = []
+def chunk_plan_from_dir(cleaned_dir: Path) -> List[Tuple[str, dict, str]]:
+    """Return deterministic (id, metadata, document) tuples without embedding."""
+    cleaned_dir = Path(cleaned_dir)
+    plan: List[Tuple[str, dict, str]] = []
+    seen_ids = set()
     for path in sorted(cleaned_dir.glob("*.txt")):
         source_name = path.stem
         text = clean_source_text(path.read_text(encoding="utf-8"))
@@ -316,20 +319,59 @@ def build_chunks_from_dir(cleaned_dir: Path) -> List[Tuple[str, List[float], dic
             for entry in entries:
                 for i, (doc, meta) in enumerate(chunk_product_entry(entry, source_name)):
                     chunk_id = f"products_{_slug(entry['name'])}_chunk_{i}"
-                    staged_items.append((chunk_id, doc, meta))
+                    if chunk_id in seen_ids:
+                        raise ValueError(f"Duplicate chunk id generated: {chunk_id}")
+                    seen_ids.add(chunk_id)
+                    plan.append((chunk_id, meta, doc))
             continue
         if len(text) < MIN_DOC_CHARS:
             continue
         for i, (doc, meta) in enumerate(chunk_page_document(source_name, text)):
-            staged_items.append((f"{source_name}_chunk_{i}", doc, meta))
+            chunk_id = f"{source_name}_chunk_{i}"
+            if chunk_id in seen_ids:
+                raise ValueError(f"Duplicate chunk id generated: {chunk_id}")
+            seen_ids.add(chunk_id)
+            plan.append((chunk_id, meta, doc))
+    return plan
 
-    documents = [item[1] for item in staged_items]
-    if not documents:
+
+def _default_embed_documents(texts: List[str]) -> List[List[float]]:
+    from app.rag.embeddings import create_embeddings
+
+    return create_embeddings(texts)
+
+
+def _default_embed_queries(texts: List[str]) -> List[List[float]]:
+    from app.rag.embeddings import create_embeddings
+
+    return create_embeddings(texts, is_query=True)
+
+
+def _embed_documents(texts: List[str], embed_fn: Optional[Callable] = None) -> List[List[float]]:
+    if not texts:
         return []
-    embeddings = create_embeddings(documents)
+    fn = embed_fn or _default_embed_documents
+    embeddings = fn(texts)
+    return [list(map(float, emb)) for emb in embeddings]
+
+
+def _embed_query(text: str, embed_fn: Optional[Callable] = None) -> List[List[float]]:
+    if embed_fn is not None:
+        return [list(map(float, emb)) for emb in embed_fn([text])]
+    return _default_embed_queries([text])
+
+
+def build_chunks_from_dir(
+    cleaned_dir: Path, embed_fn: Optional[Callable] = None
+) -> List[Tuple[str, List[float], dict, str]]:
+    """Return (id, embedding, metadata, document) tuples for a cleaned dir."""
+    plan = chunk_plan_from_dir(cleaned_dir)
+    if not plan:
+        return []
+    embeddings = _embed_documents([doc for _, _, doc in plan], embed_fn)
     return [
         (chunk_id, embedding, meta, doc)
-        for (chunk_id, doc, meta), embedding in zip(staged_items, embeddings)
+        for (chunk_id, meta, doc), embedding in zip(plan, embeddings)
     ]
 
 
@@ -344,7 +386,13 @@ def write_json(path: Path, data: dict) -> None:
 # --------------------------------------------------------------------------
 # stage
 # --------------------------------------------------------------------------
-def stage_kb(source_dir: Path, staged_dir: Path, run_id: Optional[str] = None) -> dict:
+def stage_kb(
+    source_dir: Path,
+    staged_dir: Path,
+    run_id: Optional[str] = None,
+    products_snapshot: Optional[Tuple[List[dict], Dict[str, str]]] = None,
+    products_provider: Optional[Callable[[], Tuple[List[dict], Dict[str, str]]]] = None,
+) -> dict:
     source_dir = Path(source_dir)
     staged_dir = Path(staged_dir)
     if staged_dir.exists() and any(staged_dir.iterdir()):
@@ -358,7 +406,14 @@ def stage_kb(source_dir: Path, staged_dir: Path, run_id: Optional[str] = None) -
     if not source_hashes:
         raise FileNotFoundError(f"No source .txt files found in {source_dir}")
 
-    live_products, category_names = _mongo_snapshot()
+    if products_provider is not None:
+        raw_products, raw_categories = products_provider()
+    elif products_snapshot is not None:
+        raw_products, raw_categories = products_snapshot
+    else:
+        raw_products, raw_categories = _mongo_snapshot()
+    live_products = copy.deepcopy(list(raw_products or []))
+    category_names = copy.deepcopy(dict(raw_categories or {}))
     if not live_products:
         raise RuntimeError("MongoDB returned no active products; refusing to stage an empty catalogue.")
 
@@ -583,16 +638,275 @@ def _find_duplicate_chunks(staged_dir: Path) -> List[dict]:
 
 
 # --------------------------------------------------------------------------
-# isolated index + verify
+# incremental change detection + sync
 # --------------------------------------------------------------------------
-def _assert_isolated_chroma(chroma_dir: Path, allow_live: bool = False) -> None:
+def _assert_isolated_chroma(
+    chroma_dir: Path, allow_live: bool = False, live_chroma_dir: Optional[Path] = None
+) -> None:
     resolved = Path(chroma_dir).resolve()
-    if resolved == LIVE_CHROMA_DIR.resolve() and not allow_live:
+    live = Path(live_chroma_dir or LIVE_CHROMA_DIR).resolve()
+    if resolved == live and not allow_live:
         raise ValueError("Refusing to index the live chroma_db path without explicit approval --confirm-live.")
 
 
-def index_staged(staged_dir: Path, chroma_dir: Path, collection_name: str = STAGED_COLLECTION_NAME) -> dict:
-    """Build an isolated Chroma index from validated staged docs."""
+def _snapshot_collection(collection) -> Dict[str, dict]:
+    data = collection.get(include=["documents", "metadatas", "embeddings"])
+    ids = list(data.get("ids") or [])
+    documents = list(data.get("documents") or [])
+    metadatas = list(data.get("metadatas") or [])
+    embeddings = data.get("embeddings")
+    if embeddings is None:
+        embeddings = [None] * len(ids)
+    else:
+        embeddings = list(embeddings)
+    snapshot: Dict[str, dict] = {}
+    for i, chunk_id in enumerate(ids):
+        emb = embeddings[i] if i < len(embeddings) else None
+        snapshot[str(chunk_id)] = {
+            "document": documents[i] if i < len(documents) else "",
+            "metadata": (metadatas[i] if i < len(metadatas) else {}) or {},
+            "embedding": [float(x) for x in emb] if emb is not None else None,
+        }
+    return snapshot
+
+
+def read_collection_snapshot(chroma_dir: Path, collection_name: str) -> Dict[str, dict]:
+    """Read an existing collection without creating/modifying it when absent."""
+    chroma_dir = Path(chroma_dir)
+    if not chroma_dir.exists():
+        return {}
+    try:
+        import chromadb
+
+        client = chromadb.PersistentClient(path=str(chroma_dir))
+        try:
+            collection = client.get_collection(collection_name)
+        except Exception:
+            return {}
+        return _snapshot_collection(collection)
+    except Exception:
+        return {}
+
+
+def _source_key(meta: dict) -> str:
+    meta = meta or {}
+    if str(meta.get("source", "")).lower() == "product":
+        return f"product:{meta.get('product_name', 'Unknown')}"
+    return f"page:{meta.get('page', 'page')}"
+
+
+def _plan_source_digests(plan: List[Tuple[str, dict, str]]) -> Dict[str, Dict[str, str]]:
+    sources: Dict[str, Dict[str, str]] = {}
+    for chunk_id, meta, doc in plan:
+        sig = sha256_bytes(f"{chunk_id}|{doc}|{json.dumps(meta, sort_keys=True, ensure_ascii=False)}".encode("utf-8"))
+        sources.setdefault(_source_key(meta), {})[chunk_id] = sig
+    return sources
+
+
+def _snapshot_source_digests(snapshot: Dict[str, dict]) -> Dict[str, Dict[str, str]]:
+    sources: Dict[str, Dict[str, str]] = {}
+    for chunk_id, entry in snapshot.items():
+        meta = entry.get("metadata") or {}
+        doc = entry.get("document") or ""
+        sig = sha256_bytes(f"{chunk_id}|{doc}|{json.dumps(meta, sort_keys=True, ensure_ascii=False)}".encode("utf-8"))
+        sources.setdefault(_source_key(meta), {})[chunk_id] = sig
+    return sources
+
+
+def diff_plan_against_snapshot(
+    plan: List[Tuple[str, dict, str]], snapshot: Dict[str, dict]
+) -> dict:
+    new_ids = set()
+    new_sources = _plan_source_digests(plan)
+    added_chunks: List[str] = []
+    modified_chunks: List[str] = []
+    reembed_chunks: List[str] = []
+    for chunk_id, meta, doc in plan:
+        new_ids.add(chunk_id)
+        old = snapshot.get(chunk_id)
+        if old is None:
+            added_chunks.append(chunk_id)
+            reembed_chunks.append(chunk_id)
+            continue
+        if old.get("document") != doc or (old.get("metadata") or {}) != meta:
+            modified_chunks.append(chunk_id)
+            if old.get("document") != doc or old.get("embedding") is None:
+                reembed_chunks.append(chunk_id)
+    removed_chunks = sorted(chunk_id for chunk_id in snapshot if chunk_id not in new_ids)
+    old_sources = _snapshot_source_digests(snapshot)
+    new_source_keys = set(new_sources)
+    old_source_keys = set(old_sources)
+    added_sources = sorted(new_source_keys - old_source_keys)
+    removed_sources = sorted(old_source_keys - new_source_keys)
+    modified_sources = sorted(
+        key
+        for key in (new_source_keys & old_source_keys)
+        if new_sources[key] != old_sources[key]
+    )
+    return {
+        "has_changes": bool(
+            added_chunks
+            or modified_chunks
+            or removed_chunks
+            or added_sources
+            or removed_sources
+            or modified_sources
+        ),
+        "added_chunks": added_chunks,
+        "modified_chunks": modified_chunks,
+        "removed_chunks": removed_chunks,
+        "reembed_chunks": reembed_chunks,
+        "added_sources": added_sources,
+        "modified_sources": modified_sources,
+        "removed_sources": removed_sources,
+        "unchanged_chunks": len(plan) - len(added_chunks) - len(modified_chunks),
+    }
+
+
+def detect_kb_changes(
+    cleaned_dir: Path,
+    chroma_dir: Path,
+    collection_name: str = COLLECTION_NAME,
+) -> dict:
+    """Detect added/modified/removed sources/chunks without embedding."""
+    plan = chunk_plan_from_dir(cleaned_dir)
+    snapshot = read_collection_snapshot(chroma_dir, collection_name)
+    diff = diff_plan_against_snapshot(plan, snapshot)
+    diff["planned_chunks"] = len(plan)
+    diff["existing_chunks"] = len(snapshot)
+    return diff
+
+
+def sync_collection(
+    cleaned_dir: Path,
+    chroma_dir: Path,
+    collection_name: str = COLLECTION_NAME,
+    allow_live: bool = False,
+    embed_fn: Optional[Callable] = None,
+    dry_run: bool = False,
+    live_chroma_dir: Optional[Path] = None,
+) -> dict:
+    """Incrementally update a Chroma collection: only changed chunks are
+    embedded/upserted, stale chunks are deleted by id and unchanged chunks are
+    never re-embedded or duplicated."""
+    cleaned_dir = Path(cleaned_dir)
+    chroma_dir = Path(chroma_dir)
+    _assert_isolated_chroma(chroma_dir, allow_live=allow_live, live_chroma_dir=live_chroma_dir)
+    plan = chunk_plan_from_dir(cleaned_dir)
+    if not plan:
+        raise RuntimeError("No chunks generated from cleaned KB.")
+    snapshot = read_collection_snapshot(chroma_dir, collection_name)
+    diff = diff_plan_against_snapshot(plan, snapshot)
+    base_report = {
+        "collection": collection_name,
+        "chroma_dir": str(chroma_dir),
+        "chunk_count": len(plan),
+        "existing_chunks": len(snapshot),
+        "added_chunks": diff["added_chunks"],
+        "modified_chunks": diff["modified_chunks"],
+        "removed_chunks": diff["removed_chunks"],
+        "added_sources": diff["added_sources"],
+        "modified_sources": diff["modified_sources"],
+        "removed_sources": diff["removed_sources"],
+        "unchanged_chunks": diff["unchanged_chunks"],
+        "reembed_chunks": diff["reembed_chunks"],
+    }
+    if not diff["has_changes"]:
+        base_report.update(
+            {
+                "status": "UNCHANGED",
+                "skipped": True,
+                "embedded_chunks": 0,
+                "reused_embeddings": 0,
+                "live_kb_modified": False,
+            }
+        )
+        return base_report
+    if dry_run:
+        base_report.update(
+            {
+                "status": "PLANNED",
+                "skipped": True,
+                "embedded_chunks": len(diff["reembed_chunks"]),
+                "reused_embeddings": 0,
+                "live_kb_modified": False,
+            }
+        )
+        return base_report
+
+    import chromadb
+
+    chroma_dir.mkdir(parents=True, exist_ok=True)
+    client = chromadb.PersistentClient(path=str(chroma_dir))
+    collection = client.get_or_create_collection(
+        name=collection_name, metadata={"hnsw:space": "cosine"}
+    )
+
+    plan_by_id = {chunk_id: (meta, doc) for chunk_id, meta, doc in plan}
+    changed_ids = set(diff["added_chunks"]) | set(diff["modified_chunks"])
+    need_embed: List[str] = []
+    reused: Dict[str, List[float]] = {}
+    for chunk_id in changed_ids:
+        old = snapshot.get(chunk_id)
+        _meta, doc = plan_by_id[chunk_id]
+        if old is not None and old.get("document") == doc and old.get("embedding") is not None:
+            reused[chunk_id] = old["embedding"]
+        else:
+            need_embed.append(chunk_id)
+
+    ordered_changed = [chunk_id for chunk_id, _, _ in plan if chunk_id in changed_ids]
+    ordered_need_embed = [chunk_id for chunk_id, _, _ in plan if chunk_id in set(need_embed)]
+    embeddings = _embed_documents(
+        [plan_by_id[chunk_id][1] for chunk_id in ordered_need_embed], embed_fn
+    )
+    embed_map: Dict[str, List[float]] = dict(reused)
+    embed_map.update({chunk_id: emb for chunk_id, emb in zip(ordered_need_embed, embeddings)})
+
+    if ordered_changed:
+        collection.upsert(
+            ids=ordered_changed,
+            documents=[plan_by_id[cid][1] for cid in ordered_changed],
+            embeddings=[embed_map[cid] for cid in ordered_changed],
+            metadatas=[plan_by_id[cid][0] for cid in ordered_changed],
+        )
+    if diff["removed_chunks"]:
+        collection.delete(ids=diff["removed_chunks"])
+
+    final_count = collection.count()
+    if final_count != len(plan):
+        raise RuntimeError(
+            f"Index integrity check failed after sync: expected {len(plan)} chunks, found {final_count}"
+        )
+
+    base_report.update(
+        {
+            "status": "UPDATED",
+            "skipped": False,
+            "embedded_chunks": len(ordered_need_embed),
+            "reused_embeddings": len(reused),
+            "final_chunk_count": final_count,
+            "live_kb_modified": bool(
+                allow_live
+                and chroma_dir.resolve()
+                == Path(live_chroma_dir or LIVE_CHROMA_DIR).resolve()
+            ),
+        }
+    )
+    return base_report
+
+
+# --------------------------------------------------------------------------
+# isolated index + verify
+# --------------------------------------------------------------------------
+
+
+def index_staged(
+    staged_dir: Path,
+    chroma_dir: Path,
+    collection_name: str = STAGED_COLLECTION_NAME,
+    embed_fn: Optional[Callable] = None,
+) -> dict:
+    """Build or incrementally update an isolated Chroma index from validated docs."""
     staged_dir = Path(staged_dir)
     chroma_dir = Path(chroma_dir)
     _assert_isolated_chroma(chroma_dir)
@@ -600,27 +914,16 @@ def index_staged(staged_dir: Path, chroma_dir: Path, collection_name: str = STAG
     if validation["status"] != "PASS":
         raise RuntimeError(f"Staged KB failed validation: {validation['errors']}")
 
-    import chromadb
-
     manifest = json.loads((staged_dir / "manifest.json").read_text(encoding="utf-8"))
-    chunks = build_chunks_from_dir(staged_dir)
-    if not chunks:
+    plan = chunk_plan_from_dir(staged_dir)
+    if not plan:
         raise RuntimeError("No chunks generated from staged KB.")
-
-    chroma_dir.mkdir(parents=True, exist_ok=True)
-    client = chromadb.PersistentClient(path=str(chroma_dir))
-    try:
-        client.delete_collection(collection_name)
-    except Exception:
-        pass
-    collection = client.get_or_create_collection(
-        name=collection_name, metadata={"hnsw:space": "cosine"}
-    )
-    collection.upsert(
-        ids=[c[0] for c in chunks],
-        documents=[c[3] for c in chunks],
-        embeddings=[c[1] for c in chunks],
-        metadatas=[c[2] for c in chunks],
+    sync_report = sync_collection(
+        staged_dir,
+        chroma_dir,
+        collection_name=collection_name,
+        allow_live=False,
+        embed_fn=embed_fn,
     )
     report = {
         "status": "PASS",
@@ -629,16 +932,31 @@ def index_staged(staged_dir: Path, chroma_dir: Path, collection_name: str = STAG
         "chroma_dir": str(chroma_dir),
         "isolated_from_live": chroma_dir.resolve() != LIVE_CHROMA_DIR.resolve(),
         "live_kb_modified": False,
-        "chunk_count": len(chunks),
-        "product_chunks": sum(1 for c in chunks if c[2].get("source") == "product"),
-        "page_chunks": sum(1 for c in chunks if c[2].get("source") == "page"),
+        "sync_status": sync_report.get("status"),
+        "skipped": bool(sync_report.get("skipped")),
+        "embedded_chunks": sync_report.get("embedded_chunks", 0),
+        "reused_embeddings": sync_report.get("reused_embeddings", 0),
+        "added_chunks": len(sync_report.get("added_chunks") or []),
+        "modified_chunks": len(sync_report.get("modified_chunks") or []),
+        "removed_chunks": len(sync_report.get("removed_chunks") or []),
+        "chunk_count": len(plan),
+        "product_chunks": sum(1 for _, meta, _ in plan if meta.get("source") == "product"),
+        "page_chunks": sum(1 for _, meta, _ in plan if meta.get("source") == "page"),
         "unknown_product_metadata": sum(
-            1 for c in chunks if c[2].get("source") == "product" and c[2].get("product_name") in (None, "", "Unknown")
+            1 for _, meta, _ in plan if meta.get("source") == "product" and meta.get("product_name") in (None, "", "Unknown")
         ),
-        "chunks_by_source": _count_by(chunks),
+        "chunks_by_source": _count_by_plan(plan),
     }
     write_json(staged_dir / "index_report.json", report)
     return report
+
+
+def _count_by_plan(plan) -> dict:
+    counts: Dict[str, int] = {}
+    for _, meta, _ in plan:
+        key = meta.get("product_name") if meta.get("source") == "product" else meta.get("page", "page")
+        counts[str(key)] = counts.get(str(key), 0) + 1
+    return counts
 
 
 def _count_by(chunks) -> dict:
@@ -649,15 +967,47 @@ def _count_by(chunks) -> dict:
     return counts
 
 
-def verify_staged_index(
-    staged_dir: Path, chroma_dir: Path, collection_name: str = STAGED_COLLECTION_NAME
-) -> dict:
-    """Run deterministic retrieval checks against the isolated staged index."""
-    from app.rag.embeddings import create_embeddings
+def _build_verification_queries(staged_dir: Path, collection) -> List[dict]:
+    products_file = Path(staged_dir) / "products.txt"
+    queries: List[dict] = []
+    if products_file.exists():
+        for entry in parse_product_entries(products_file.read_text(encoding="utf-8"))[:4]:
+            queries.append(
+                {
+                    "question": f"Tell me about {entry['name']}",
+                    "expect_contains": entry["name"],
+                }
+            )
+    data = collection.get(include=["documents", "metadatas"])
+    combined = " ".join(str(d or "") for d in (data.get("documents") or []))
+    combined += " " + " ".join(str(m or {}) for m in (data.get("metadatas") or []))
+    if re.search(r"privacy", combined, re.IGNORECASE):
+        queries.append({"question": "What is your privacy policy?", "expect_contains": "privacy"})
+    phone_match = re.search(r"0\d{3}-\d{7}", combined)
+    if phone_match:
+        queries.append(
+            {
+                "question": "How can I contact LumeLuxe?",
+                "expect_contains": phone_match.group(0),
+            }
+        )
+    return queries
 
+
+def verify_staged_index(
+    staged_dir: Path,
+    chroma_dir: Path,
+    collection_name: str = STAGED_COLLECTION_NAME,
+    embed_fn: Optional[Callable] = None,
+    allow_live: bool = False,
+    live_chroma_dir: Optional[Path] = None,
+    report_name: str = "retrieval_verification.json",
+    queries: Optional[List[dict]] = None,
+) -> dict:
+    """Run deterministic retrieval checks against the staged/live index."""
     staged_dir = Path(staged_dir)
     chroma_dir = Path(chroma_dir)
-    _assert_isolated_chroma(chroma_dir)
+    _assert_isolated_chroma(chroma_dir, allow_live=allow_live, live_chroma_dir=live_chroma_dir)
     import chromadb
 
     client = chromadb.PersistentClient(path=str(chroma_dir))
@@ -673,21 +1023,15 @@ def verify_staged_index(
             "queries": [],
             "errors": ["isolated collection is empty"],
         }
-        write_json(staged_dir / "retrieval_verification.json", report)
+        write_json(staged_dir / report_name, report)
         return report
 
-    queries = [
-        {"question": "What are the benefits of the whitening beauty cream?", "expect_contains": "Lume Luxe Beauty Cream"},
-        {"question": "Tell me about the herbal hair oil", "expect_contains": "Lume Luxe Hair Oil"},
-        {"question": "What does the herbal shampoo do?", "expect_contains": "LumeLuxe Herbal Shampoo"},
-        {"question": "Tell me about the beauty serum", "expect_contains": "Lume Luxe Beauty Serum"},
-        {"question": "What is your privacy policy?", "expect_contains": "privacy"},
-        {"question": "How can I contact LumeLuxe?", "expect_contains": "0331-6640555"},
-    ]
+    if queries is None:
+        queries = _build_verification_queries(staged_dir, collection)
     results = []
-    all_pass = True
+    all_pass = bool(queries)
     for q in queries:
-        embedding = create_embeddings([q["question"]], is_query=True)
+        embedding = _embed_query(q["question"], embed_fn)
         res = collection.query(
             query_embeddings=embedding,
             n_results=min(5, count),
@@ -720,18 +1064,41 @@ def verify_staged_index(
         "live_kb_modified": False,
         "queries": results,
     }
-    write_json(staged_dir / "retrieval_verification.json", report)
+    if not queries:
+        report["errors"] = ["no verification queries could be derived"]
+    write_json(staged_dir / report_name, report)
     return report
 
 
 # --------------------------------------------------------------------------
 # apply / rollback (approval-gated; never run without human approval)
 # --------------------------------------------------------------------------
-def _backup_live(backup_dir: Path) -> dict:
+def _clear_chroma_clients() -> None:
+    """Release cached Chroma clients so Windows file locks are dropped before
+    copying/replacing index files and so reads see restored backups."""
+    try:
+        from chromadb.api.client import SharedSystemClient
+
+        SharedSystemClient.clear_system_cache()
+    except Exception:
+        pass
+    gc.collect()
+
+
+def _backup_live(
+    backup_dir: Path,
+    cleaned_dir: Optional[Path] = None,
+    chroma_dir: Optional[Path] = None,
+) -> dict:
     backup_dir = Path(backup_dir)
+    cleaned_dir = Path(cleaned_dir or LIVE_CLEANED_DIR)
+    chroma_dir = Path(chroma_dir or LIVE_CHROMA_DIR)
+    _clear_chroma_clients()
     backup_dir.mkdir(parents=True, exist_ok=True)
     files = {}
-    for label, src in (("cleaned", LIVE_CLEANED_DIR), ("chroma_db", LIVE_CHROMA_DIR)):
+    existed = {}
+    for label, src in (("cleaned", cleaned_dir), ("chroma_db", chroma_dir)):
+        existed[label] = src.exists()
         if not src.exists():
             continue
         dest = backup_dir / label
@@ -740,10 +1107,84 @@ def _backup_live(backup_dir: Path) -> dict:
     manifest = {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "backup_dir": str(backup_dir),
+        "cleaned_dir": str(cleaned_dir),
+        "chroma_dir": str(chroma_dir),
+        "existed": existed,
         "files": files,
     }
     write_json(backup_dir / "backup_manifest.json", manifest)
     return manifest
+
+
+def _sync_cleaned_from_staged(staged_dir: Path, live_cleaned_dir: Path) -> dict:
+    staged_dir = Path(staged_dir)
+    live_cleaned_dir = Path(live_cleaned_dir)
+    live_cleaned_dir.mkdir(parents=True, exist_ok=True)
+    staged_hashes = sha256_tree(staged_dir)
+    live_hashes = sha256_tree(live_cleaned_dir)
+    added = sorted(set(staged_hashes) - set(live_hashes))
+    modified = sorted(
+        name for name in set(staged_hashes) & set(live_hashes)
+        if staged_hashes[name] != live_hashes[name]
+    )
+    removed = sorted(set(live_hashes) - set(staged_hashes))
+    for name in removed:
+        try:
+            (live_cleaned_dir / name).unlink()
+        except FileNotFoundError:
+            pass
+    for name in added + modified:
+        temp = live_cleaned_dir / f".{name}.tmp"
+        shutil.copy2(staged_dir / name, temp)
+        os.replace(temp, live_cleaned_dir / name)
+    return {"added_files": added, "modified_files": modified, "removed_files": removed}
+
+
+def _restore_live_dirs(
+    backup_dir: Path, cleaned_dir: Optional[Path] = None, chroma_dir: Optional[Path] = None
+) -> None:
+    backup_dir = Path(backup_dir)
+    cleaned_dir = Path(cleaned_dir or LIVE_CLEANED_DIR)
+    chroma_dir = Path(chroma_dir or LIVE_CHROMA_DIR)
+    cleaned_backup = backup_dir / "cleaned"
+    chroma_backup = backup_dir / "chroma_db"
+    manifest_path = backup_dir / "backup_manifest.json"
+    existed = {}
+    if manifest_path.exists():
+        try:
+            existed = json.loads(manifest_path.read_text(encoding="utf-8")).get("existed", {})
+        except Exception:
+            existed = {}
+    if cleaned_backup.exists():
+        cleaned_dir.mkdir(parents=True, exist_ok=True)
+        backup_files = {p.name for p in cleaned_backup.glob("*.txt")}
+        for old in list(cleaned_dir.glob("*.txt")):
+            if old.name not in backup_files:
+                old.unlink()
+        for path in sorted(cleaned_backup.glob("*.txt")):
+            shutil.copy2(path, cleaned_dir / path.name)
+    elif existed.get("cleaned") is False:
+        for old in list(cleaned_dir.glob("*.txt")):
+            old.unlink()
+    if chroma_backup.exists():
+        last_error: Optional[Exception] = None
+        for _attempt in range(5):
+            try:
+                _clear_chroma_clients()
+                if chroma_dir.exists():
+                    shutil.rmtree(chroma_dir)
+                shutil.copytree(chroma_backup, chroma_dir)
+                last_error = None
+                break
+            except (PermissionError, OSError) as exc:
+                last_error = exc
+                gc.collect()
+                time.sleep(0.2)
+        if last_error is not None:
+            raise last_error
+    elif existed.get("chroma_db") is False:
+        if chroma_dir.exists():
+            shutil.rmtree(chroma_dir, ignore_errors=True)
 
 
 def apply_staged(
@@ -752,6 +1193,11 @@ def apply_staged(
     approved_by: str,
     confirm_apply: bool,
     confirm_live: bool,
+    live_cleaned_dir: Optional[Path] = None,
+    live_chroma_dir: Optional[Path] = None,
+    collection_name: str = COLLECTION_NAME,
+    embed_fn: Optional[Callable] = None,
+    verify_after: bool = True,
 ) -> dict:
     if not confirm_apply or not approved_by.strip():
         raise PermissionError(
@@ -761,6 +1207,8 @@ def apply_staged(
     if not confirm_live:
         raise PermissionError("Human approval required: pass --confirm-live to replace live KB/index.")
     staged_dir = Path(staged_dir)
+    live_cleaned_dir = Path(live_cleaned_dir or LIVE_CLEANED_DIR)
+    live_chroma_dir = Path(live_chroma_dir or LIVE_CHROMA_DIR)
     validation = validate_staged(staged_dir)
     if validation["status"] != "PASS":
         raise RuntimeError(f"Staged KB failed validation: {validation['errors']}")
@@ -776,65 +1224,90 @@ def apply_staged(
     if not verified_chroma.exists():
         raise RuntimeError("Verified isolated index directory is missing; re-run index/verify.")
 
-    backup_manifest = _backup_live(Path(backup_dir))
-    # Promote staged text docs only (never manifest/report JSON).
-    for old in LIVE_CLEANED_DIR.glob("*.txt"):
-        old.unlink()
-    for path in sorted(staged_dir.glob("*.txt")):
-        shutil.copy2(path, LIVE_CLEANED_DIR / path.name)
-
-    # Rebuild live Chroma from promoted docs.
-    import chromadb
-
-    chunks = build_chunks_from_dir(LIVE_CLEANED_DIR)
-    client = chromadb.PersistentClient(path=str(LIVE_CHROMA_DIR))
+    backup_manifest = _backup_live(backup_dir, live_cleaned_dir, live_chroma_dir)
     try:
-        client.delete_collection(COLLECTION_NAME)
-    except Exception:
-        pass
-    collection = client.get_or_create_collection(
-        name=COLLECTION_NAME, metadata={"hnsw:space": "cosine"}
-    )
-    collection.upsert(
-        ids=[c[0] for c in chunks],
-        documents=[c[3] for c in chunks],
-        embeddings=[c[1] for c in chunks],
-        metadatas=[c[2] for c in chunks],
-    )
-    report = {
-        "status": "PASS",
-        "applied_at": datetime.now(timezone.utc).isoformat(),
-        "approved_by": approved_by,
-        "staged_dir": str(staged_dir),
-        "backup_dir": str(backup_dir),
-        "backup_files": backup_manifest.get("files"),
-        "chunk_count": len(chunks),
-        "live_kb_modified": True,
-    }
+        file_sync = _sync_cleaned_from_staged(staged_dir, live_cleaned_dir)
+        # Incremental live update: only changed chunks are embedded/upserted;
+        # stale ids are deleted. The collection is never dropped/replaced.
+        sync_report = sync_collection(
+            staged_dir,
+            live_chroma_dir,
+            collection_name=collection_name,
+            allow_live=True,
+            embed_fn=embed_fn,
+            live_chroma_dir=live_chroma_dir,
+        )
+        live_verification = None
+        if verify_after:
+            live_verification = verify_staged_index(
+                staged_dir,
+                live_chroma_dir,
+                collection_name=collection_name,
+                embed_fn=embed_fn,
+                allow_live=True,
+                live_chroma_dir=live_chroma_dir,
+                report_name="live_retrieval_verification.json",
+            )
+            if live_verification.get("status") != "PASS":
+                raise RuntimeError(
+                    f"Live retrieval verification failed after update: {live_verification}"
+                )
+        report = {
+            "status": "PASS",
+            "applied_at": datetime.now(timezone.utc).isoformat(),
+            "approved_by": approved_by,
+            "staged_dir": str(staged_dir),
+            "backup_dir": str(backup_dir),
+            "backup_files": backup_manifest.get("files"),
+            "chunk_count": len(chunk_plan_from_dir(staged_dir)),
+            "sync_report": sync_report,
+            "file_sync": file_sync,
+            "live_verification": live_verification,
+            "live_kb_modified": True,
+        }
+    except Exception as exc:
+        # Recover automatically from any failed live-affecting operation.
+        try:
+            _restore_live_dirs(backup_dir, live_cleaned_dir, live_chroma_dir)
+            rollback_error = None
+        except Exception as restore_exc:  # pragma: no cover - defensive
+            rollback_error = f"{type(restore_exc).__name__}: {restore_exc}"
+        write_json(
+            Path(backup_dir) / "auto_rollback_report.json",
+            {
+                "restored_at": datetime.now(timezone.utc).isoformat(),
+                "failed_with": f"{type(exc).__name__}: {exc}",
+                "restored": rollback_error is None,
+                "rollback_error": rollback_error,
+            },
+        )
+        raise RuntimeError(
+            "KB update failed and live KB/index was restored from backup."
+            if rollback_error is None
+            else f"KB update failed and rollback also failed: {rollback_error}"
+        ) from exc
     write_json(staged_dir / "apply_report.json", report)
     return report
 
 
-def rollback_live(backup_dir: Path, confirm_rollback: bool, approved_by: str) -> dict:
+def rollback_live(
+    backup_dir: Path,
+    confirm_rollback: bool,
+    approved_by: str,
+    live_cleaned_dir: Optional[Path] = None,
+    live_chroma_dir: Optional[Path] = None,
+) -> dict:
     if not confirm_rollback or not approved_by.strip():
         raise PermissionError(
             "Human approval required: pass --approved-by <name> and --confirm-rollback."
         )
     backup_dir = Path(backup_dir)
+    live_cleaned_dir = Path(live_cleaned_dir or LIVE_CLEANED_DIR)
+    live_chroma_dir = Path(live_chroma_dir or LIVE_CHROMA_DIR)
     manifest_path = backup_dir / "backup_manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Backup manifest missing: {manifest_path}")
-    cleaned_backup = backup_dir / "cleaned"
-    chroma_backup = backup_dir / "chroma_db"
-    if cleaned_backup.exists():
-        for old in LIVE_CLEANED_DIR.glob("*.txt"):
-            old.unlink()
-        for path in sorted(cleaned_backup.glob("*.txt")):
-            shutil.copy2(path, LIVE_CLEANED_DIR / path.name)
-    if chroma_backup.exists():
-        if LIVE_CHROMA_DIR.exists():
-            shutil.rmtree(LIVE_CHROMA_DIR)
-        shutil.copytree(chroma_backup, LIVE_CHROMA_DIR)
+    _restore_live_dirs(backup_dir, live_cleaned_dir, live_chroma_dir)
     report = {
         "status": "PASS",
         "rolled_back_at": datetime.now(timezone.utc).isoformat(),
@@ -842,6 +1315,214 @@ def rollback_live(backup_dir: Path, confirm_rollback: bool, approved_by: str) ->
         "backup_dir": str(backup_dir),
     }
     write_json(backup_dir / "rollback_report.json", report)
+    return report
+
+
+# --------------------------------------------------------------------------
+# automatic approved KB synchronization
+# --------------------------------------------------------------------------
+def sync_kb(
+    source_dir: Path,
+    staged_dir: Path,
+    isolated_chroma_dir: Path,
+    *,
+    backup_dir: Optional[Path] = None,
+    approved_by: str = "",
+    confirm_apply: bool = False,
+    confirm_live: bool = False,
+    products_snapshot: Optional[Tuple[List[dict], Dict[str, str]]] = None,
+    products_provider: Optional[Callable[[], Tuple[List[dict], Dict[str, str]]]] = None,
+    live_cleaned_dir: Optional[Path] = None,
+    live_chroma_dir: Optional[Path] = None,
+    collection_name: str = COLLECTION_NAME,
+    staged_collection_name: str = STAGED_COLLECTION_NAME,
+    embed_fn: Optional[Callable] = None,
+) -> dict:
+    """Detect approved KB changes, stage+validate+verify them, and (only with
+    explicit human approval) promote them incrementally with backup/rollback.
+
+    Without all three approval inputs this never touches the live KB/index.
+    """
+    source_dir = Path(source_dir)
+    staged_dir = Path(staged_dir)
+    isolated_chroma_dir = Path(isolated_chroma_dir)
+    live_cleaned_dir = Path(live_cleaned_dir or LIVE_CLEANED_DIR)
+    live_chroma_dir = Path(live_chroma_dir or LIVE_CHROMA_DIR)
+    if staged_dir.resolve() == live_cleaned_dir.resolve():
+        raise ValueError("Staging directory must not be the live cleaned directory.")
+    if isolated_chroma_dir.resolve() == live_chroma_dir.resolve():
+        raise ValueError("Isolated index path must not be the live chroma_db path.")
+
+    manifest = stage_kb(
+        source_dir,
+        staged_dir,
+        products_snapshot=products_snapshot,
+        products_provider=products_provider,
+    )
+    staged_validation = validate_staged(staged_dir)
+    if staged_validation["status"] != "PASS":
+        report = {
+            "status": "FAIL",
+            "stage": "validation",
+            "errors": staged_validation.get("errors", []),
+            "live_kb_modified": False,
+            "run_id": manifest.get("run_id"),
+        }
+        write_json(staged_dir / "sync_report.json", report)
+        return report
+
+    plan = chunk_plan_from_dir(staged_dir)
+    staged_hashes = sha256_tree(staged_dir)
+    live_hashes = sha256_tree(live_cleaned_dir)
+    added_files = sorted(set(staged_hashes) - set(live_hashes))
+    removed_files = sorted(set(live_hashes) - set(staged_hashes))
+    modified_files = sorted(
+        name
+        for name in set(staged_hashes) & set(live_hashes)
+        if staged_hashes[name] != live_hashes[name]
+    )
+    live_snapshot = read_collection_snapshot(live_chroma_dir, collection_name)
+    index_diff = diff_plan_against_snapshot(plan, live_snapshot)
+    source_changes = bool(added_files or removed_files or modified_files)
+    has_changes = source_changes or index_diff["has_changes"]
+    change_summary = {
+        "has_changes": has_changes,
+        "added_files": added_files,
+        "modified_files": modified_files,
+        "removed_files": removed_files,
+        "added_sources": index_diff["added_sources"],
+        "modified_sources": index_diff["modified_sources"],
+        "removed_sources": index_diff["removed_sources"],
+        "added_chunks": index_diff["added_chunks"],
+        "modified_chunks": index_diff["modified_chunks"],
+        "removed_chunks": index_diff["removed_chunks"],
+        "unchanged_chunks": index_diff["unchanged_chunks"],
+        "reembed_chunks": index_diff["reembed_chunks"],
+    }
+
+    base = {
+        "run_id": manifest.get("run_id"),
+        "staged_dir": str(staged_dir),
+        "source_dir": str(source_dir),
+        "isolated_chroma_dir": str(isolated_chroma_dir),
+        "change_summary": change_summary,
+        "validation": staged_validation,
+        "live_kb_modified": False,
+    }
+    if not has_changes:
+        report = {
+            **base,
+            "status": "UNCHANGED",
+            "skipped": True,
+            "stage": "unchanged",
+            "message": "No approved KB changes detected; skipped embedding and index updates.",
+        }
+        write_json(staged_dir / "sync_report.json", report)
+        return report
+
+    try:
+        isolated_index = index_staged(
+            staged_dir,
+            isolated_chroma_dir,
+            collection_name=staged_collection_name,
+            embed_fn=embed_fn,
+        )
+        isolated_verify = verify_staged_index(
+            staged_dir,
+            isolated_chroma_dir,
+            collection_name=staged_collection_name,
+            embed_fn=embed_fn,
+        )
+    except Exception as exc:
+        report = {
+            **base,
+            "status": "FAIL",
+            "stage": "isolated_index_or_verification",
+            "error": f"{type(exc).__name__}: {exc}",
+            "message": "Isolated staging index failed; live KB/index was not modified.",
+        }
+        write_json(staged_dir / "sync_report.json", report)
+        return report
+
+    if isolated_verify.get("status") != "PASS":
+        report = {
+            **base,
+            "status": "FAIL",
+            "stage": "isolated_verification",
+            "isolated_index": isolated_index,
+            "isolated_verification": isolated_verify,
+            "message": "Isolated retrieval validation failed; live KB/index was not modified.",
+        }
+        write_json(staged_dir / "sync_report.json", report)
+        return report
+
+    if not (confirm_apply and confirm_live and approved_by.strip()):
+        report = {
+            **base,
+            "status": "STAGED_PENDING_HUMAN_APPROVAL",
+            "skipped": False,
+            "stage": "pending_human_approval",
+            "isolated_index": isolated_index,
+            "isolated_verification": isolated_verify,
+            "message": "Staged, validated and isolated-verified. Live promotion requires --approved-by, --confirm-apply and --confirm-live.",
+        }
+        write_json(staged_dir / "sync_report.json", report)
+        return report
+
+    if backup_dir is None:
+        raise ValueError("backup_dir is required before any live-affecting KB update.")
+    try:
+        apply_report = apply_staged(
+            staged_dir,
+            Path(backup_dir),
+            approved_by=approved_by,
+            confirm_apply=True,
+            confirm_live=True,
+            live_cleaned_dir=live_cleaned_dir,
+            live_chroma_dir=live_chroma_dir,
+            collection_name=collection_name,
+            embed_fn=embed_fn,
+        )
+    except PermissionError:
+        raise
+    except Exception as exc:
+        rollback_info = {}
+        rollback_report_path = Path(backup_dir) / "auto_rollback_report.json"
+        if rollback_report_path.exists():
+            try:
+                rollback_info = json.loads(rollback_report_path.read_text(encoding="utf-8"))
+            except Exception:
+                rollback_info = {}
+        rolled_back = bool(rollback_info.get("restored"))
+        report = {
+            **base,
+            "status": "FAIL_ROLLED_BACK" if rolled_back else "FAIL_ROLLBACK_ERROR",
+            "stage": "live_apply",
+            "error": f"{type(exc).__name__}: {exc}",
+            "rolled_back": rolled_back,
+            "backup_dir": str(backup_dir),
+            "isolated_index": isolated_index,
+            "isolated_verification": isolated_verify,
+            "message": (
+                "Live update failed; automatic rollback restored the pre-update backup."
+                if rolled_back
+                else "Live update failed and automatic rollback could not be confirmed; inspect the backup and restore manually."
+            ),
+        }
+        write_json(staged_dir / "sync_report.json", report)
+        return report
+
+    report = {
+        **base,
+        "status": "APPLIED",
+        "skipped": False,
+        "stage": "applied",
+        "live_kb_modified": True,
+        "isolated_index": isolated_index,
+        "isolated_verification": isolated_verify,
+        "apply_report": apply_report,
+    }
+    write_json(staged_dir / "sync_report.json", report)
     return report
 
 
@@ -910,6 +1591,23 @@ def _cmd_rollback(args) -> int:
     return 0
 
 
+def _cmd_sync(args) -> int:
+    staged_dir = Path(args.staged)
+    isolated = Path(args.isolated_chroma) if args.isolated_chroma else staged_dir.parent / f"{staged_dir.name}_chroma"
+    report = sync_kb(
+        Path(args.source),
+        staged_dir,
+        isolated,
+        backup_dir=Path(args.backup_dir) if args.backup_dir else None,
+        approved_by=args.approved_by or "",
+        confirm_apply=bool(args.confirm_apply),
+        confirm_live=bool(args.confirm_live),
+        collection_name=args.collection,
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report.get("status") in ("APPLIED", "UNCHANGED", "STAGED_PENDING_HUMAN_APPROVAL") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="LumeLuxe staged KB maintenance (B6/E1).")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -951,6 +1649,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_rollback.add_argument("--approved-by", required=True)
     p_rollback.add_argument("--confirm-rollback", action="store_true")
     p_rollback.set_defaults(func=_cmd_rollback)
+
+    p_sync = sub.add_parser(
+        "sync",
+        help="Detect approved KB changes, stage/validate/isolated-verify, and apply incrementally with approval.",
+    )
+    p_sync.add_argument("--source", default=str(DEFAULT_SOURCE_DIR))
+    p_sync.add_argument(
+        "--staged",
+        default=str(DEFAULT_STAGING_ROOT / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")),
+    )
+    p_sync.add_argument("--isolated-chroma", default=None)
+    p_sync.add_argument("--backup-dir", default=None)
+    p_sync.add_argument("--approved-by", default="")
+    p_sync.add_argument("--confirm-apply", action="store_true")
+    p_sync.add_argument("--confirm-live", action="store_true")
+    p_sync.add_argument("--collection", default=COLLECTION_NAME)
+    p_sync.set_defaults(func=_cmd_sync)
 
     return parser
 

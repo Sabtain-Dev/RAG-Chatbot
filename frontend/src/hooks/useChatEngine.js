@@ -521,6 +521,7 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
     let assistantId = null;
     let sourcesFound = false;
     let streamError = null;
+    let sawDone = false;
 
     const markIncomplete = (label) => {
       if (!assistantId) return;
@@ -607,7 +608,13 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
             return true;
           }
 
-          // 'done' and unknown frame types are ignored.
+          if (payload.type === 'done') {
+            // Only an explicit happy-path done frame marks the response complete.
+            sawDone = payload.complete !== false;
+            return false;
+          }
+
+          // Unknown frame types are ignored.
           return false;
         },
       });
@@ -627,6 +634,15 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
       if (!gotFirst) {
         finish('ready');
         appendNoticeItem(COPY.emptyStream, { retry: true });
+        return;
+      }
+
+      if (!sawDone) {
+        // The connection closed without an explicit done frame: never show
+        // the partial answer as a completed response.
+        markIncomplete(COPY.incomplete);
+        finish('error');
+        appendNoticeItem(COPY.incomplete, { retry: true });
         return;
       }
 
@@ -752,7 +768,13 @@ export function useChatEngine({ apiBase, fetchImpl } = {}) {
         message.role === 'system',
     );
     const lastConversationMessage = conversation[conversation.length - 1];
-    if (lastConversationMessage && lastConversationMessage.role === 'assistant') {
+    if (
+      lastConversationMessage &&
+      lastConversationMessage.role === 'assistant' &&
+      lastConversationMessage.incompleteLabel
+    ) {
+      // Replace only the failed/incomplete assistant response; completed
+      // earlier answers and the user's message are preserved.
       next = next.filter(
         (message) => message.id !== lastConversationMessage.id,
       );

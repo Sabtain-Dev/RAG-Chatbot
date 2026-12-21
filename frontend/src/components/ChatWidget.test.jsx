@@ -321,6 +321,262 @@ describe('ChatWidget streaming, stop, retry, and errors', () => {
     expect(window.__LumeLuxeChat.state.messages.filter((m) => m.role === 'assistant')).toHaveLength(1);
   });
 
+  it('marks an answer incomplete and retryable when the stream ends without an explicit done frame', async () => {
+    const user = userEvent.setup();
+    const { api, container } = renderWidget({
+      streamResponder: (call, index) => {
+        if (index === 0) {
+          // Connection closes after valid tokens but without an explicit done.
+          return makeStreamResponse(
+            [
+              sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+              sseEvent({ type: 'token', content: 'Partial without done' }),
+            ],
+            { signal: call.options.signal },
+          );
+        }
+        return makeStreamResponse(
+          [
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+            sseEvent({ type: 'token', content: 'Complete retry' }),
+            sseEvent({ type: 'done' }),
+          ],
+          { signal: call.options.signal },
+        );
+      },
+    });
+    await waitReady();
+    await openWidget(user);
+    await user.type(getInput(), 'Question without done{Enter}');
+
+    await waitFor(() => {
+      expect(container.querySelector('.ll-notice')).not.toBeNull();
+    });
+    expect(container.querySelector('.ll-msg--bot .ll-msg__content').textContent).toContain(
+      'Partial without done',
+    );
+    expect(container.querySelector('.ll-msg--bot .ll-msg__error')).toHaveTextContent(
+      COPY.incomplete,
+    );
+    expect(container.querySelector('.ll-notice')).toHaveTextContent(COPY.incomplete);
+    expect(container.querySelector('.ll-notice__btn')).toHaveTextContent('Retry');
+    expect(window.__LumeLuxeChat.state.status).toBe('error');
+    expect(window.__LumeLuxeChat.state.messages.find((m) => m.role === 'assistant'))
+      .toMatchObject({ incompleteLabel: COPY.incomplete });
+
+    await user.click(container.querySelector('.ll-notice__btn'));
+    await waitFor(() => expect(container.textContent).toContain('Complete retry'));
+    expect(api.calls.stream).toHaveLength(2);
+    expect(api.calls.stream[1].body.message).toBe('Question without done');
+    expect(container.querySelectorAll('.ll-msg--user')).toHaveLength(1);
+    expect(container.querySelectorAll('.ll-msg--bot')).toHaveLength(1);
+    expect(container.querySelector('.ll-msg__error')).toBeNull();
+    expect(container.querySelector('.ll-notice')).toBeNull();
+    expect(window.__LumeLuxeChat.state.status).toBe('ready');
+  });
+
+  it('treats a done frame with complete:false as incomplete and never as a completed answer', async () => {
+    const user = userEvent.setup();
+    const { container } = renderWidget({
+      streamResponder: (call) =>
+        makeStreamResponse(
+          [
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+            sseEvent({ type: 'token', content: 'Truncated but flagged' }),
+            sseEvent({ type: 'done', complete: false }),
+          ],
+          { signal: call.options.signal },
+        ),
+    });
+    await waitReady();
+    await openWidget(user);
+    await user.type(getInput(), 'Question flagged incomplete{Enter}');
+
+    await waitFor(() => {
+      expect(container.querySelector('.ll-notice')).not.toBeNull();
+    });
+    const assistant = window.__LumeLuxeChat.state.messages.find(
+      (m) => m.role === 'assistant',
+    );
+    expect(assistant).toMatchObject({
+      text: 'Truncated but flagged',
+      incompleteLabel: COPY.incomplete,
+    });
+    expect(container.querySelector('.ll-msg--bot .ll-msg__error')).toHaveTextContent(
+      COPY.incomplete,
+    );
+    expect(container.querySelector('.ll-notice__btn')).toHaveTextContent('Retry');
+    expect(window.__LumeLuxeChat.state.status).toBe('error');
+  });
+
+  it('retries only the incomplete assistant response and preserves earlier completed messages', async () => {
+    const user = userEvent.setup();
+    const { api, container } = renderWidget({
+      streamResponder: (call, index) => {
+        if (index === 0) {
+          return makeStreamResponse(
+            [
+              sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+              sseEvent({ type: 'token', content: 'First complete answer' }),
+              sseEvent({ type: 'done' }),
+            ],
+            { signal: call.options.signal },
+          );
+        }
+        if (index === 1) {
+          return makeStreamResponse(
+            [
+              sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+              sseEvent({ type: 'token', content: 'Second partial ' }),
+              sseEvent({ type: 'error', content: 'The assistant is still waking up. Please try again in a moment.' }),
+            ],
+            { signal: call.options.signal },
+          );
+        }
+        return makeStreamResponse(
+          [
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+            sseEvent({ type: 'token', content: 'Second recovered answer' }),
+            sseEvent({ type: 'done' }),
+          ],
+          { signal: call.options.signal },
+        );
+      },
+    });
+    await waitReady();
+    await openWidget(user);
+
+    await user.type(getInput(), 'First question{Enter}');
+    await waitFor(() => expect(container.textContent).toContain('First complete answer'));
+
+    await user.type(getInput(), 'Second question{Enter}');
+    await waitFor(() => expect(container.textContent).toContain('Second partial'));
+    await waitFor(() => expect(container.querySelector('.ll-notice')).not.toBeNull());
+
+    expect(container.querySelectorAll('.ll-msg--user')).toHaveLength(2);
+    expect(container.querySelectorAll('.ll-msg--bot')).toHaveLength(2);
+    expect(container.querySelectorAll('.ll-msg__error')).toHaveLength(1);
+    expect(container.textContent).toContain('First complete answer');
+
+    await user.click(container.querySelector('.ll-notice__btn'));
+    await waitFor(() => expect(container.textContent).toContain('Second recovered answer'));
+
+    expect(api.calls.stream).toHaveLength(3);
+    expect(api.calls.stream.map((call) => call.body.message)).toEqual([
+      'First question',
+      'Second question',
+      'Second question',
+    ]);
+    expect(container.querySelectorAll('.ll-msg--user')).toHaveLength(2);
+    expect(container.querySelectorAll('.ll-msg--bot')).toHaveLength(2);
+    expect(container.querySelectorAll('.ll-msg__error')).toHaveLength(0);
+    expect(container.querySelector('.ll-notice')).toBeNull();
+    expect(container.textContent).toContain('First complete answer');
+    expect(container.textContent).toContain('Second recovered answer');
+    expect(container.textContent).not.toContain('Second partial');
+  });
+
+  it('updates the source note when final meta confirms retrieved evidence', async () => {
+    const user = userEvent.setup();
+    const { container } = renderWidget({
+      streamResponder: (call) =>
+        makeStreamResponse(
+          [
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: false }),
+            sseEvent({ type: 'token', content: 'Grounded ' }),
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+            sseEvent({ type: 'token', content: 'answer.' }),
+            sseEvent({ type: 'done' }),
+          ],
+          { signal: call.options.signal },
+        ),
+    });
+    await waitReady();
+    await openWidget(user);
+    await user.type(getInput(), 'Grounded question{Enter}');
+
+    await waitFor(() => expect(container.textContent).toContain('Grounded answer.'));
+    expect(container.querySelector('.ll-msg--bot .ll-msg__source')).toHaveTextContent(
+      COPY.sourceNote,
+    );
+    expect(window.__LumeLuxeChat.state.messages.find((m) => m.role === 'assistant'))
+      .toMatchObject({ sourcesFound: true, text: 'Grounded answer.' });
+    expect(window.__LumeLuxeChat.state.status).toBe('ready');
+  });
+
+  it('renders the approved clickable WhatsApp link inside contact answers', async () => {
+    const user = userEvent.setup();
+    const { container } = renderWidget({
+      streamResponder: (call) =>
+        makeStreamResponse(
+          [
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: true }),
+            sseEvent({
+              type: 'token',
+              content:
+                'Need more help?\n\ud83c\udf10 Website: https://lumeluxe.pk\n\ud83d\udcde Phone: +92 331 6640555\n\ud83d\udcac WhatsApp: ',
+            }),
+            sseEvent({ type: 'token', content: LINKS.whatsapp }),
+            sseEvent({ type: 'done' }),
+          ],
+          { signal: call.options.signal },
+        ),
+    });
+    await waitReady();
+    await openWidget(user);
+    await user.type(getInput(), 'How can I contact LumeLuxe?{Enter}');
+
+    await waitFor(() => {
+      expect(container.querySelector('.ll-msg--bot')).not.toBeNull();
+    });
+    await waitFor(() => {
+      expect(window.__LumeLuxeChat.state.status).toBe('ready');
+      expect(window.__LumeLuxeChat.state.busy).toBe(false);
+    });
+    const botRow = container.querySelector('.ll-msg--bot');
+    const links = within(botRow).getAllByRole('link');
+    const whatsappLinks = links.filter(
+      (link) => link.getAttribute('href') === LINKS.whatsapp,
+    );
+    expect(whatsappLinks).toHaveLength(1);
+    expect(whatsappLinks[0]).toHaveAttribute('href', LINKS.whatsapp);
+    expect(whatsappLinks[0]).toHaveAttribute('target', '_blank');
+    expect(whatsappLinks[0]).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(whatsappLinks[0].textContent).toBe(LINKS.whatsapp);
+    expect(botRow.textContent).toContain('+92 331 6640555');
+    expect(botRow.textContent).toContain('https://lumeluxe.pk');
+  });
+
+  it('renders the approved WhatsApp link clickable inside streaming error notices', async () => {
+    const user = userEvent.setup();
+    const errorText = `The assistant is temporarily unavailable. Please try again in a moment, or contact the LumeLuxe team for help:\nNeed more help?\n🌐 Website: https://lumeluxe.pk\n📞 Phone: +92 331 6640555\n💬 WhatsApp: ${LINKS.whatsapp}`;
+    const { container } = renderWidget({
+      streamResponder: (call) =>
+        makeStreamResponse(
+          [
+            sseEvent({ type: 'meta', session_id: call.body.session_id, sources_found: false }),
+            sseEvent({ type: 'error', content: errorText }),
+          ],
+          { signal: call.options.signal },
+        ),
+    });
+    await waitReady();
+    await openWidget(user);
+    await user.type(getInput(), 'Help{Enter}');
+
+    await waitFor(() => expect(container.querySelector('.ll-notice')).not.toBeNull());
+    const notice = container.querySelector('.ll-notice');
+    const whatsappLinks = within(notice)
+      .getAllByRole('link')
+      .filter((link) => link.getAttribute('href') === LINKS.whatsapp);
+    expect(whatsappLinks).toHaveLength(1);
+    expect(whatsappLinks[0]).toHaveAttribute('href', LINKS.whatsapp);
+    expect(whatsappLinks[0]).toHaveAttribute('target', '_blank');
+    expect(whatsappLinks[0]).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(notice.textContent).toContain('+92 331 6640555');
+    expect(within(notice).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+
   it('handles an SSE error frame after partial text by labeling incomplete and showing retryable notice', async () => {
     const user = userEvent.setup();
     const sseErrorMessage = 'The assistant is still waking up. Please try again in a moment.';

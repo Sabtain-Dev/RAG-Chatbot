@@ -103,6 +103,27 @@ describe('SSE parsing', () => {
     ]);
   });
 
+  it('flushes a trailing SSE frame that arrives without a final blank-line separator', async () => {
+    const events = [];
+    const body = makeStreamResponse([
+      'data: {"type":"meta","session_id":"s1","sources_found":false}\n\n',
+      'data: {"type":"token","content":"Tail"}\n\n',
+      'data: {"type":"done"}',
+    ]);
+    const reader = body.body.getReader();
+    await consumeChatStream(reader, {
+      onEvent: (payload) => {
+        events.push(payload);
+        return false;
+      },
+    });
+    expect(events).toEqual([
+      { type: 'meta', session_id: 's1', sources_found: false },
+      { type: 'token', content: 'Tail' },
+      { type: 'done' },
+    ]);
+  });
+
   it('stops and cancels the reader when onEvent requests it (SSE error frame)', async () => {
     const body = makeStreamResponse([
       sseEvent({ type: 'token', content: 'partial' }),
