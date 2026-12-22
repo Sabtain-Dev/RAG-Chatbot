@@ -615,6 +615,34 @@ body.ll-scroll-locked {
   color: #7a4a05;
 }
 
+.ll-msg__contact-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  margin: 2px 0;
+  padding: 5px 10px;
+  border: 1px solid var(--color-gold);
+  border-radius: 999px;
+  color: var(--color-ink);
+  background: #fffaf0;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.ll-msg__content a.ll-msg__contact-link:hover,
+.ll-msg__contact-link:hover {
+  color: #fff;
+  background: var(--color-gold);
+  text-decoration: none;
+}
+
+.ll-msg__contact-link:focus-visible {
+  outline: 2px solid var(--color-gold);
+  outline-offset: 2px;
+}
+
 .ll-msg__content code {
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.92em;

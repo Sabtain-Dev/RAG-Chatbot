@@ -56,9 +56,9 @@ export const COPY = Object.freeze({
   announceStopped: 'Response stopped.',
   announceCleared: 'Conversation cleared. New session started.',
   disclaimer:
-    'AI-generated answers may be inaccurate. Please verify product details on the product page before ordering.',
-  retention:
-    'Browser keeps only a random session ID and old session IDs queued for reset while offline. Messages stay in this tab and briefly in server RAM (up to 6 per session, 30-minute idle expiry, 500 sessions max; a restart clears all). Start over clears this chat now and resets the old session when online; it never deletes other sessions.',
+    'AI-generated answers may be inaccurate. Please verify details before ordering.',
+  // retention:
+  //   'Browser keeps only a random session ID and old session IDs queued for reset while offline. Messages stay in this tab and briefly in server RAM (up to 6 per session, 30-minute idle expiry, 500 sessions max; a restart clears all). Start over clears this chat now and resets the old session when online; it never deletes other sessions.',
 });
 
 export const PROMPTS = Object.freeze([
@@ -68,9 +68,10 @@ export const PROMPTS = Object.freeze([
 ]);
 
 export const LINKS = Object.freeze({
+  website: 'https://lumeluxe.pk',
   whatsapp:
     'https://wa.me/923316640555?text=Hello!%20I%20would%20like%20to%20place%20an%20order.%20Please%20guide%20me%20with%20the%20details.',
-  privacy: 'https://lumeluxe.vercel.app/about#privacy-policy',
+  privacy: 'https://lumeluxe.pk/about#privacy-policy',
 });
 
 export const STATUS_DISPLAY = Object.freeze({

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import { LINKS } from '../config/chatConfig.js';
 import MarkdownContent, { sanitizeUrl } from './markdown.jsx';
 
 describe('safe markdown renderer', () => {
@@ -54,13 +55,29 @@ describe('safe markdown renderer', () => {
 
   it('never nests anchors when a markdown link label is itself a URL', () => {
     const { container } = render(
-      <MarkdownContent text={'[https://lumeluxe.pk/](https://lumeluxe.pk/)'} />,
+      <MarkdownContent text={'[https://example.com/](https://example.com/)'} />,
     );
     const links = container.querySelectorAll('a');
     expect(links).toHaveLength(1);
     expect(links[0].querySelector('a')).toBeNull();
+    expect(links[0]).toHaveAttribute('href', 'https://example.com/');
+    expect(links[0]).toHaveTextContent('https://example.com/');
+  });
+
+  it('renders verified contact URLs as labeled buttons', () => {
+    const { container } = render(
+      <MarkdownContent
+        text={`Website: ${LINKS.website}\nWhatsApp: ${LINKS.whatsapp}`}
+      />,
+    );
+    const links = container.querySelectorAll('a.ll-msg__contact-link');
+    expect(links).toHaveLength(2);
     expect(links[0]).toHaveAttribute('href', 'https://lumeluxe.pk/');
-    expect(links[0]).toHaveTextContent('https://lumeluxe.pk/');
+    expect(links[0]).toHaveTextContent('Visit Website');
+    expect(links[1]).toHaveAttribute('href', LINKS.whatsapp);
+    expect(links[1]).toHaveTextContent('Continue on WhatsApp');
+    expect(container.textContent).not.toContain('https://lumeluxe.pk');
+    expect(container.textContent).not.toContain('https://wa.me/');
   });
 
   it('never injects raw HTML from assistant output', () => {

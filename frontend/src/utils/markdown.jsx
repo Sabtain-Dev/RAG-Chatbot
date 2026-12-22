@@ -1,4 +1,5 @@
 import React from 'react';
+import { LINKS } from '../config/chatConfig.js';
 
 /**
  * Safe markdown renderer for assistant messages.
@@ -40,6 +41,32 @@ const INLINE_PATTERNS = [
   { type: 'bare', regex: /(^|[\s(])(https?:\/\/[^\s<)]+)/ },
 ];
 
+const CONTACT_LINK_LABELS = Object.freeze({
+  [new URL(LINKS.website).href]: 'Visit Website',
+  [LINKS.whatsapp]: 'Continue on WhatsApp',
+});
+
+function contactLinkLabel(url) {
+  return CONTACT_LINK_LABELS[url] || null;
+}
+
+function renderContactLink(url, key) {
+  const label = contactLinkLabel(url);
+  if (!label) return null;
+
+  return (
+    <a
+      key={key}
+      className="ll-msg__contact-link"
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      {label}
+    </a>
+  );
+}
+
 function renderInline(text, keyPrefix, allowLinks = true) {
   const nodes = [];
   let rest = String(text ?? '');
@@ -74,17 +101,22 @@ function renderInline(text, keyPrefix, allowLinks = true) {
     } else if (type === 'link') {
       const safe = sanitizeUrl(match[2]);
       if (safe) {
-        nodes.push(
-          <a
-            key={key}
-            href={safe}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {/* Link labels may contain bold/code but never nested anchors. */}
-            {renderInline(match[1], key + 'a', false)}
-          </a>,
-        );
+        const contactLink = renderContactLink(safe, key);
+        if (contactLink) {
+          nodes.push(contactLink);
+        } else {
+          nodes.push(
+            <a
+              key={key}
+              href={safe}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {/* Link labels may contain bold/code but never nested anchors. */}
+              {renderInline(match[1], key + 'a', false)}
+            </a>,
+          );
+        }
       } else {
         nodes.push(
           <React.Fragment key={key}>
@@ -98,15 +130,18 @@ function renderInline(text, keyPrefix, allowLinks = true) {
       if (prefix) nodes.push(prefix);
       const safe = sanitizeUrl(rawUrl);
       if (safe) {
+        const contactLink = renderContactLink(safe, key);
         nodes.push(
-          <a
-            key={key}
-            href={safe}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {rawUrl}
-          </a>,
+          contactLink || (
+            <a
+              key={key}
+              href={safe}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {rawUrl}
+            </a>
+          ),
         );
       } else {
         nodes.push(rawUrl);

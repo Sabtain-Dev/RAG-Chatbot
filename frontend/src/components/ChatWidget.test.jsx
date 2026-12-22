@@ -542,9 +542,14 @@ describe('ChatWidget streaming, stop, retry, and errors', () => {
     expect(whatsappLinks[0]).toHaveAttribute('href', LINKS.whatsapp);
     expect(whatsappLinks[0]).toHaveAttribute('target', '_blank');
     expect(whatsappLinks[0]).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(whatsappLinks[0].textContent).toBe(LINKS.whatsapp);
+    expect(whatsappLinks[0]).toHaveClass('ll-msg__contact-link');
+    expect(whatsappLinks[0].textContent).toBe('Continue on WhatsApp');
     expect(botRow.textContent).toContain('+92 331 6640555');
-    expect(botRow.textContent).toContain('https://lumeluxe.pk');
+    expect(botRow.textContent).not.toContain('https://lumeluxe.pk');
+    expect(within(botRow).getByRole('link', { name: 'Visit Website' })).toHaveAttribute(
+      'href',
+      'https://lumeluxe.pk/',
+    );
   });
 
   it('renders the approved WhatsApp link clickable inside streaming error notices', async () => {
@@ -573,6 +578,13 @@ describe('ChatWidget streaming, stop, retry, and errors', () => {
     expect(whatsappLinks[0]).toHaveAttribute('href', LINKS.whatsapp);
     expect(whatsappLinks[0]).toHaveAttribute('target', '_blank');
     expect(whatsappLinks[0]).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(whatsappLinks[0]).toHaveClass('ll-msg__contact-link');
+    expect(whatsappLinks[0]).toHaveTextContent('Continue on WhatsApp');
+    expect(within(notice).getByRole('link', { name: 'Visit Website' })).toHaveAttribute(
+      'href',
+      'https://lumeluxe.pk/',
+    );
+    expect(notice.textContent).not.toContain('https://lumeluxe.pk');
     expect(notice.textContent).toContain('+92 331 6640555');
     expect(within(notice).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
   });
