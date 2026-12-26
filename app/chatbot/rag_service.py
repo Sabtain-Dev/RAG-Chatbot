@@ -19,10 +19,12 @@ from app.chatbot.output_safety import (
 from app.chatbot.product_catalog import (
     CatalogSnapshot,
     LiveProduct,
+    ProductMatch,
     ProductMatcher,
     build_matcher,
     format_money,
     get_live_catalog,
+    normalize_text,
 )
 from app.chatbot.retriever import BROADER_DISTANCE_THRESHOLD, retrieve
 from app.core.config import CONTACT_INFO
@@ -95,7 +97,12 @@ COMPARISON_INTENT_RE = re.compile(
 )
 DESCRIPTIVE_INTENT_RE = re.compile(
     r"\b(tell me about|describe|description|benefits?|ingredients?|good for|"
-    r"used for|what does .* do|how does .* work)\b",
+    r"better for|suitable for|best for|recommended for|used for|"
+    r"net weight|weight|volume|size|what does .* do|how does .* work)\b",
+    re.IGNORECASE,
+)
+BENEFIT_INTENT_RE = re.compile(
+    r"\b(benefits?|advantages?|good for|used for|what does .* do)\b",
     re.IGNORECASE,
 )
 CATALOGUE_LIST_RE = re.compile(
@@ -105,6 +112,16 @@ LIST_QUERY_RE = re.compile(
     r"\b(what|which|list|show|give|tell|price|prices|cost|stock|available|availability)\b",
     re.IGNORECASE,
 )
+OUT_OF_SCOPE_CREATIVE_RE = re.compile(
+    r"\b(?:write|create|compose|generate|tell)\b[^.!?]*\b"
+    r"(?:poem|story|song|joke|rap|haiku|script)\b",
+    re.IGNORECASE,
+)
+UNKNOWN_PRODUCT_PREFIX_STOPWORDS = {
+    "a", "an", "about", "availability", "can", "current", "cost", "costs",
+    "do", "does", "for", "how", "is", "me", "much", "my", "of", "please",
+    "price", "prices", "stock", "tell", "the", "what", "which", "you",
+}
 
 PRICE_LINE_RE = re.compile(r"^\s*(?:Price|Original Price|Availability)\s*:.*$", re.IGNORECASE | re.MULTILINE)
 PRICE_TOKEN_RE = re.compile(r"(?:Rs\.?|PKR|\$)\s*[\d,]+(?:\.\d+)?", re.IGNORECASE)
@@ -224,6 +241,35 @@ class RAGService:
             return "Goodbye! Have a wonderful day and thank you for visiting Lumeluxe!"
         return None
 
+    @staticmethod
+    def _check_out_of_scope_creative_request(message: str) -> Optional[str]:
+        if OUT_OF_SCOPE_CREATIVE_RE.search(message):
+            return (
+                "I can help with LumeLuxe products, prices, delivery, and store policies. "
+                "Please ask a store-related question."
+            )
+        return None
+
+    @staticmethod
+    def _has_specific_unknown_product(
+        message: str,
+        matches: List[ProductMatch],
+    ) -> bool:
+        """Detect a named unknown product that only matched a generic alias."""
+        normalized = normalize_text(message)
+        for match in matches:
+            if len(match.keys) <= 1:
+                continue
+            prefix = normalized[: match.start]
+            meaningful = [
+                token
+                for token in prefix.split()
+                if token not in UNKNOWN_PRODUCT_PREFIX_STOPWORDS
+            ]
+            if len(meaningful) >= 2:
+                return True
+        return False
+
     def _clean_search_query(self, message: str) -> str:
         cleaned = message.strip()
         while True:
@@ -298,7 +344,16 @@ class RAGService:
                     if key not in keys:
                         keys.append(key)
             ambiguous_alias = any(len(match.keys) > 1 for match in direct_matches)
-            if ambiguous_alias and len(keys) > 1 and not compare_intent:
+            descriptive_intent = bool(DESCRIPTIVE_INTENT_RE.search(message))
+            specific_unknown = self._has_specific_unknown_product(message, direct_matches)
+            if ambiguous_alias and len(keys) > 1 and specific_unknown:
+                return Resolution(query=self._clean_search_query(message), products=[])
+            if (
+                ambiguous_alias
+                and len(keys) > 1
+                and not compare_intent
+                and not descriptive_intent
+            ):
                 names = [matcher.display_name(k) for k in keys]
                 return Resolution(
                     query="",
@@ -724,6 +779,32 @@ class RAGService:
 
         return None
 
+    @staticmethod
+    def _benefit_answer(
+        message: str,
+        resolution: Resolution,
+        documents: list[dict],
+        matcher: ProductMatcher,
+    ) -> Optional[str]:
+        """Return a deterministic benefit answer from matching KB evidence."""
+        if not resolution.products or not BENEFIT_INTENT_RE.search(message):
+            return None
+        for key in resolution.products:
+            name = matcher.display_name(key)
+            for item in documents:
+                text = _sanitize_kb_document(item.get("document", ""))
+                if not text or key not in matcher.match_keys(text):
+                    continue
+                if not re.search(
+                    r"\b(?:benefit|benefits|help|helps|reduce|improve|control|"
+                    r"support|nourish|cleanse|hydrate|brighten|soothe|formulated)\b",
+                    text,
+                    re.IGNORECASE,
+                ):
+                    continue
+                return f"{name} is described in the store information as:\n{text}"
+        return None
+
     # ---------- Retrieval / generation preparation ----------
     def _retrieve_with_retry(self, query: str) -> list[dict]:
         docs = retrieve(query, top_k=self.top_k)
@@ -751,6 +832,16 @@ class RAGService:
                 session_id=session_id,
                 kind="answer",
                 answer=conversational_reply,
+                sources_found=False,
+                question=request.message,
+            )
+
+        out_of_scope_reply = self._check_out_of_scope_creative_request(request.message)
+        if out_of_scope_reply:
+            return Prepared(
+                session_id=session_id,
+                kind="answer",
+                answer=out_of_scope_reply,
                 sources_found=False,
                 question=request.message,
             )
@@ -795,6 +886,21 @@ class RAGService:
                 kind="answer",
                 answer=self._fallback_answer(),
                 sources_found=False,
+                question=request.message,
+            )
+
+        benefit_answer = self._benefit_answer(
+            request.message,
+            resolution,
+            docs,
+            matcher,
+        )
+        if benefit_answer:
+            return Prepared(
+                session_id=session_id,
+                kind="answer",
+                answer=benefit_answer,
+                sources_found=True,
                 question=request.message,
             )
 

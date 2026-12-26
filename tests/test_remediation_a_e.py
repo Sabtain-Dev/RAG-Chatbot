@@ -181,6 +181,17 @@ def test_a_unrelated_or_unavailable_llm_answer_is_not_labeled_sourced():
     assert "couldn't find" in _tokens(events).lower()
 
 
+def test_out_of_scope_creative_request_is_answered_without_llm():
+    with patch.object(rag_module, "get_live_catalog") as live_catalog:
+        prepared = service._prepare(
+            ChatRequest(message="Write me a poem about cats.", session_id=_session())
+        )
+    live_catalog.assert_not_called()
+    assert prepared.kind == "answer"
+    assert "LumeLuxe products" in prepared.answer
+    assert "poem" not in prepared.answer.lower()
+
+
 def test_a_relevant_evidence_used_marks_sourced_and_stream_meta_gates_until_final():
     matcher, snapshot = _matcher_snapshot()
     docs = [

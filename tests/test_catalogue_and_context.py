@@ -134,6 +134,124 @@ def test_ambiguous_product_reference_asks_for_clarification():
     assert "Herbal Cream A" in resolution.clarify
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Which serum is better for acne-prone skin?",
+        "Which soap is suitable for oily skin?",
+    ],
+)
+def test_suitability_question_bypasses_generic_alias_clarification(message):
+    products = (
+        _product("acne serum", "Acne Serum", "1440", category="Skincare"),
+        _product("hyaluronic serum", "Hyaluronic Serum", "1440", category="Skincare"),
+        _product("charcoal herbal soap", "Charcoal Herbal Soap", "600", category="Herbal Soap"),
+        _product("multani mitti herbal soap", "Multani Mitti Herbal Soap", "600", category="Herbal Soap"),
+    )
+    matcher = ProductMatcher(
+        [
+            ProductEntity(
+                key=p.key,
+                name=p.name,
+                category=p.category,
+                live=p,
+                aliases={p.key, "serum" if "serum" in p.key else "soap"},
+            )
+            for p in products
+        ]
+    )
+    resolution = service._resolve_request(message, [], matcher)
+    assert resolution.clarify is None
+    assert len(resolution.products) >= 2
+
+
+def test_unknown_specific_product_does_not_ask_about_generic_soap_alias():
+    products = (
+        _product("acne herbal soap", "Acne Herbal Soap", "600", category="Herbal Soap"),
+        _product("charcoal herbal soap", "Charcoal Herbal Soap", "600", category="Herbal Soap"),
+    )
+    matcher = ProductMatcher(
+        [
+            ProductEntity(
+                key=p.key,
+                name=p.name,
+                category=p.category,
+                live=p,
+                aliases={p.key, "soap"},
+            )
+            for p in products
+        ]
+    )
+    resolution = service._resolve_request(
+        "What is the price of Vitamin C Herbal Soap?", [], matcher
+    )
+    assert resolution.clarify is None
+    assert resolution.products == []
+    assert "Vitamin C Herbal Soap" in resolution.query
+
+
+def test_net_weight_question_uses_retrieval_not_price_only_answer():
+    matcher, snapshot = _matcher_and_snapshot()
+    resolution = service._resolve_request(
+        "What is the price and net weight of Lume Luxe Beauty Cream?",
+        [],
+        matcher,
+    )
+    assert service._structured_answer(
+        "What is the price and net weight of Lume Luxe Beauty Cream?",
+        resolution,
+        snapshot,
+        matcher,
+    ) is None
+
+
+def test_benefit_answer_uses_alternate_product_name_in_kb():
+    product = _product(
+        "lume luxe beauty cream",
+        "Lume Luxe Beauty Cream",
+        "1530",
+        "1800",
+        category="Skincare",
+    )
+    matcher = ProductMatcher(
+        [
+            ProductEntity(
+                key=product.key,
+                name=product.name,
+                category=product.category,
+                live=product,
+                aliases={
+                    product.key,
+                    "beauty cream",
+                    "cream",
+                    "lume luxe whitening cream",
+                },
+            )
+        ]
+    )
+    documents = [
+        {
+            "document": (
+                "Lume Luxe Whitening Cream helps brighten skin, improve uneven "
+                "skin tone, and reduce dark spots."
+            )
+        }
+    ]
+    resolution = Resolution(
+        query="benefits of Lume Luxe Beauty Cream",
+        products=[product.key],
+    )
+    answer = service._benefit_answer(
+        "What are the benefits of Lume Luxe Beauty Cream?",
+        resolution,
+        documents,
+        matcher,
+    )
+    assert answer is not None
+    assert "Lume Luxe Beauty Cream" in answer
+    assert "brighten skin" in answer
+
+
 def test_ordinal_and_other_reference():
     matcher, snapshot = _matcher_and_snapshot()
     history = _history(
